@@ -1,0 +1,63 @@
+name: P1.2a Offline credential-separated broker
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/broker-p12a.yml']
+permissions: {}
+concurrency:
+  group: atlas-broker-offline
+  cancel-in-progress: false
+jobs:
+  broker:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Test bounded Unix socket broker with networkless container
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          lab="$(mktemp -d)"
+          pid=""
+          cleanup() {
+            if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+            rm -rf "$lab"
+          }
+          trap cleanup EXIT
+          mkdir "$lab/socket" "$lab/client"
+          chmod 0755 "$lab/socket" "$lab/client"
+          cd "$lab"
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/8968a796b33131a0c2b639ace50c25733813577b/prototype/inference-broker/broker.py' -o 'broker.py'
+          [[ "$(git hash-object 'broker.py')" == '4f85ddd70934e0754aa058c2431f27c65c9d8951' ]]
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/8968a796b33131a0c2b639ace50c25733813577b/prototype/inference-broker/probe.py' -o 'probe.py'
+          [[ "$(git hash-object 'probe.py')" == '56a8d89835f4f967493efa057446aca2418f04dc' ]]
+          mv probe.py client/probe.py
+          chmod 0444 client/probe.py
+          docker pull --platform linux/amd64 docker.io/library/python:3.12-slim-bookworm
+          image="$(docker image inspect --format '{{index .RepoDigests 0}}' docker.io/library/python:3.12-slim-bookworm)"
+          [[ "$image" =~ ^(docker\.io/library/|library/)?python@sha256:[0-9a-f]{64}$ ]]
+          echo "Resolved client image: $image"
+          fake="FAKE_$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+          env -i PATH=/usr/bin:/bin P12_FAKE_UPSTREAM_SECRET="$fake" python3 -I broker.py "$lab/socket/infer.sock" > broker.log 2>&1 &
+          pid=$!
+          unset fake
+          for i in {1..50}; do
+            [[ -S "$lab/socket/infer.sock" ]] && grep -q P12_READY broker.log && break
+            kill -0 "$pid"
+            sleep 0.1
+          done
+          [[ -S "$lab/socket/infer.sock" ]]
+          grep -q P12_READY broker.log
+          timeout -k 5s 60s docker run --rm --pull never --platform linux/amd64 --network none --read-only --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --pids-limit 32 --memory 256m --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=16m --mount "type=bind,source=$lab/socket,target=/broker,readonly" --mount "type=bind,source=$lab/client,target=/client,readonly" --entrypoint python "$image" -I /client/probe.py
+          python3 - broker.log <<'PY'
+          import json,sys
+          events=[json.loads(line.split(" ",1)[1]) for line in open(sys.argv[1]) if line.startswith("P12_BROKER ")]
+          assert len(events)==13, len(events)
+          assert sum(e["status"]==200 for e in events)==1
+          assert all(e["mock_calls"]==0 for e in events[:11])
+          assert events[-2]=={"status":200,"mock_calls":1}
+          assert events[-1]=={"status":429,"mock_calls":1}
+          print("P12_RESULT client_checks=13 mock_calls=1 real_provider_calls=0 budget_enforced=true")
+          PY
