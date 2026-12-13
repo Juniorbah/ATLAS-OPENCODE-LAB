@@ -1,0 +1,87 @@
+name: M2.4 Gateway and LiteLLM isolated integration
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/litellm-m24.yml']
+permissions: {}
+jobs:
+  integration:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Fetch exact previously qualified image and source
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/m24"
+          mkdir -p "$lab/fixture"
+          cd "$lab"
+          curl -fsSL --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/6b6bdcd10980bef0a92953198a1911c51c57b64d/prototype/provider-qualification/litellm_m24.py' -o 'litellm_m24.py'
+          [[ "$(git hash-object 'litellm_m24.py')" == 'c9715a9cfd60c7bc2607ebab75a3365217bb4568' ]]
+          curl -fsSL --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/6b6bdcd10980bef0a92953198a1911c51c57b64d/prototype/review-gateway/executor.mjs' -o 'executor.mjs'
+          [[ "$(git hash-object 'executor.mjs')" == 'f95b72d6a4a3026bc30727caf79607dbb89f2e9a' ]]
+          curl -fsSL --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/6b6bdcd10980bef0a92953198a1911c51c57b64d/prototype/review-gateway/catalog.mjs' -o 'catalog.mjs'
+          [[ "$(git hash-object 'catalog.mjs')" == 'ce3a243eabc5cca848d451d00a3beda074978535' ]]
+          curl -fsSL --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/6b6bdcd10980bef0a92953198a1911c51c57b64d/prototype/review-gateway/route.mjs' -o 'route.mjs'
+          [[ "$(git hash-object 'route.mjs')" == 'fa29df3db29ef6695016e219bdc6f3fb2029554e' ]]
+          cp litellm_m24.py fixture/
+          chmod 0555 fixture
+          chmod 0444 fixture/litellm_m24.py
+          docker pull --platform linux/amd64 'ghcr.io/berriai/litellm@sha256:81d3e9bd0f7f2009b8da0fcf2c047f8b83b1dabbd040e62db613cb43ea597bed'
+          docker pull --platform linux/amd64 'python@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64'
+      - name: Exercise unchanged gateway with fixed mock adapter
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/m24"
+          cd "$lab"
+          mock="atlas-m24-mock-$GITHUB_RUN_ID"
+          candidate="atlas-m24-client-$GITHUB_RUN_ID"
+          trap 'docker rm -f "$candidate" "$mock" >/dev/null 2>&1 || true' EXIT
+          common=(--pull never --platform linux/amd64 --read-only --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --memory 1024m --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=128m --mount "type=bind,source=$lab/fixture,target=/fixture,readonly" --env HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1)
+          docker run -d --name "$mock" "${common[@]}" --network none --entrypoint python 'python@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64' -I /fixture/litellm_m24.py mock >/dev/null
+          [[ "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$mock")" == none ]]
+          for i in {1..30}; do
+            docker logs "$mock" 2>&1 | grep -q '^M24_READY$' && break
+            sleep 0.2
+          done
+          docker logs "$mock" 2>&1 | grep -q '^M24_READY$'
+          export M24_MOCK="$mock" M24_CANDIDATE="$candidate" M24_LAB="$lab"
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import {spawnSync} from "node:child_process";
+          import {createExecutor} from "./executor.mjs";
+          const input={caseId:"expiry-boundary-v1",dataClass:"synthetic",freePlanConfirmed:true,providerState:"available"};
+          let calls=0;
+          const run=createExecutor(async request=>{
+            calls++;
+            const args=["run","-i","--name",process.env.M24_CANDIDATE,"--pull","never","--platform","linux/amd64","--read-only","--user","65534:65534","--cap-drop","ALL","--security-opt","no-new-privileges","--pids-limit","128","--memory","1024m","--cpus","1","--tmpfs","/tmp:rw,nosuid,nodev,mode=1777,size=128m","--mount","type=bind,source="+process.env.M24_LAB+"/fixture,target=/fixture,readonly","--network","container:"+process.env.M24_MOCK,"--env","HOME=/tmp","--env","LITELLM_LOCAL_MODEL_COST_MAP=True","--env","LITELLM_TELEMETRY=False","--entrypoint","python","ghcr.io/berriai/litellm@sha256:81d3e9bd0f7f2009b8da0fcf2c047f8b83b1dabbd040e62db613cb43ea597bed","-I","/fixture/litellm_m24.py","adapter"];
+            const p=spawnSync("docker",args,{input:JSON.stringify(request),encoding:"utf8",timeout:45000,maxBuffer:262144});
+            if(p.error||p.status!==0) throw Error("adapter failed");
+            const lines=p.stdout.split("\n").filter(l=>l.startsWith("M24_TRANSPORT "));
+            if(lines.length!==1) throw Error("missing bounded response");
+            return JSON.parse(lines[0].slice("M24_TRANSPORT ".length));
+          });
+          for(const bad of [{...input,dataClass:"private"},{...input,freePlanConfirmed:false},{...input,providerState:"unavailable"},{...input,prompt:"arbitrary"}]){
+            assert.equal((await run(bad)).status,"blocked");
+          }
+          assert.equal(calls,0);
+          const result=await run(input);
+          console.log("M24_GATEWAY",JSON.stringify(result));
+          assert.equal(result.status,"review_ready");
+          assert.deepEqual(result.findings,[{line:2,kind:"logic"}]);
+          assert.equal(result.usage.total_tokens,82);
+          assert.equal(result.requiresHumanReview,true);
+          assert.equal(result.automaticFallback,false);
+          assert.equal((await run(input)).reason,"budget_consumed");
+          assert.equal(calls,1);
+          console.log("M24_GATEWAY_PASS",JSON.stringify({blockedBeforeTransport:4,accepted:1,replayDenied:1,transportCalls:calls}));
+          JS
+          docker logs "$mock" > mock.log 2>&1
+          python3 - <<'PY'
+          import json,pathlib
+          records=[json.loads(l[len("M24_ATTEMPT "):]) for l in pathlib.Path("mock.log").read_text().splitlines() if l.startswith("M24_ATTEMPT ")]
+          assert records==[{"contract":True}], records
+          print("M24_MOCK_PASS",json.dumps({"mockRequests":len(records),"realProviderCalls":0}))
+          PY
