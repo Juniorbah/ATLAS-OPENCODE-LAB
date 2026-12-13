@@ -1,4 +1,4 @@
-name: P0.5 Groq free-tier synthetic API smoke
+name: P0.5 Groq free-tier SDK synthetic smoke
 on:
   workflow_dispatch:
     inputs:
@@ -15,53 +15,64 @@ jobs:
   smoke:
     if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.actor == 'Juniorbah' && github.run_attempt == 1 && inputs.free_plan_confirmed == true
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
-      - name: Single synthetic request (no checkout, no retries)
+      - name: Install pinned official SDK without provider credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/groq-lab"
+          "$RUNNER_TEMP/groq-lab/bin/python" -m pip --isolated --disable-pip-version-check install --index-url https://pypi.org/simple --only-binary=:all: --no-cache-dir --retries 0 --timeout 20 'groq==1.7.0'
+          "$RUNNER_TEMP/groq-lab/bin/python" -m pip check
+          "$RUNNER_TEMP/groq-lab/bin/python" -c 'import groq; assert groq.__version__ == "1.7.0"; print("Official SDK:", groq.__version__)'
+      - name: Single synthetic request using official SDK
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         shell: bash
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json, os, sys, time, urllib.request, urllib.error
+          cd "$RUNNER_TEMP"
+          timeout -k 3s 45s "$RUNNER_TEMP/groq-lab/bin/python" - <<'PY'
+          import os, sys, time, groq
           key = os.environ.get("GROQ_API_KEY", "")
           if not key:
-              sys.exit("BLOCKED: configure a key from a Groq organization on the Free plan only.")
+              sys.exit("BLOCKED: missing Groq Free plan secret.")
           model = "qwen/qwen3.8-27b"
-          payload = {"model": model, "messages": [{"role": "user", "content": "Synthetic smoke test. Calculate 17 + 25. Reply only with the decimal result."}], "max_completion_tokens": 64, "temperature": 0.7, "reasoning_effort": "none"}
-          class NoRedirect(urllib.request.HTTPRedirectHandler):
-              def redirect_request(self, req, fp, code, msg, headers, newurl):
-                  return None
-          opener = urllib.request.build_opener(NoRedirect)
-          req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"}, method="POST")
+          known = {"model_permission_blocked_org", "model_permission_blocked_project", "model_terms_required", "model_not_found", "model_decommissioned", "invalid_api_key", "rate_limit_exceeded", "permissions_error", "invalid_request_error", "authentication_error", "permission_denied", "insufficient_permissions"}
           started = time.monotonic()
           try:
-              with opener.open(req, timeout=25) as response:
-                  result = json.load(response)
-                  print("HTTP:", response.status)
+              with groq.Groq(api_key=key, base_url="https://api.groq.com", max_retries=0, timeout=25.0) as client:
+                  raw = client.chat.completions.with_raw_response.create(
+                      model=model, messages=[{"role":"user","content":"Quanto é 17 + 25? Responda somente com o resultado."}],
+                      max_completion_tokens=64, temperature=0.7, reasoning_effort="none")
+                  result = raw.parse()
+                  print("HTTP:", raw.status_code)
                   for header in ("x-ratelimit-remaining-requests", "x-ratelimit-remaining-tokens"):
-                      print(header + ":", response.headers.get(header, "not supplied"))
-          except urllib.error.HTTPError as exc:
-              print("HTTP error:", exc.code, "Retry-After:", exc.headers.get("Retry-After", "not supplied"))
-              # Publish only recognized diagnostic codes, never raw response bodies or credentials.
-              known = {"model_permission_blocked_org", "model_permission_blocked_project", "model_terms_required", "model_not_found", "model_decommissioned", "invalid_api_key", "rate_limit_exceeded", "permissions_error", "invalid_request_error", "authentication_error", "permission_denied", "insufficient_permissions"}
-              try:
-                  error = json.loads(exc.read(16384)).get("error", {})
-                  for field in ("code", "type"):
-                      value = error.get(field)
-                      print("Provider " + field + ":", value if isinstance(value, str) and value in known else "unrecognized or absent")
-              except (ValueError, AttributeError, TypeError):
-                  print("Provider error body: not recognized JSON")
-              sys.exit("NO-GO: stop without retry or paid fallback.")
+                      value = raw.headers.get(header, "")
+                      print(header + ":", value if value.isdecimal() else "not supplied")
+          except groq.APIStatusError as exc:
+              print("HTTP error:", exc.status_code)
+              headers = exc.response.headers
+              media = headers.get("content-type", "").split(";")[0].strip().lower()
+              print("Content type:", media if media in {"application/json","text/html","text/plain"} else "other or absent")
+              print("Cloudflare header present:", "cf-ray" in headers)
+              retry_after = headers.get("retry-after", "")
+              print("Retry-After seconds:", retry_after if retry_after.isdecimal() else "not supplied as seconds")
+              body = exc.body
+              if isinstance(body, dict):
+                  error = body.get("error", body)
+                  if isinstance(error, dict):
+                      for field in ("code","type"):
+                          val = error.get(field)
+                          print("Provider " + field + ":", val if isinstance(val,str) and val in known else "unrecognized or absent")
+              sys.exit("NO-GO: do not repeat, switch identity, or bypass provider access controls.")
           except Exception as exc:
-              sys.exit("NO-GO: request failed (" + type(exc).__name__ + "). No retry.")
+              sys.exit("NO-GO: " + type(exc).__name__ + "; no retry.")
           print("Elapsed seconds:", round(time.monotonic() - started, 3))
-          print("Reported model:", result.get("model"))
-          usage = result.get("usage") or {}
-          print("Reported tokens:", {k: usage.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")})
-          assert result.get("model") == model, "Unexpected model; stop."
-          text = result["choices"][0]["message"]["content"]
-          assert isinstance(text, str) and text.strip() == "42", "Unexpected synthetic answer; stop."
-          print("PASS: direct API synthetic answer confirmed. Billing and OpenCode integration remain separate gates.")
+          assert result.model == model, "Unexpected model."
+          print("Reported model:", result.model)
+          if result.usage:
+              print("Reported tokens:", result.usage.total_tokens)
+          assert (result.choices[0].message.content or "").strip() == "42", "Unexpected synthetic answer."
+          print("PASS: official SDK synthetic answer confirmed; billing and OpenCode integration remain separate gates.")
           PY
