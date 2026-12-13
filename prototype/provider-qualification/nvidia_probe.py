@@ -10,6 +10,7 @@ import unittest
 HOST = "integrate.api.nvidia.com"
 PATH = "/v1/chat/completions"
 MODELS = ("z-ai/glm-5.3-flash", "minimaxai/minimax-m3.1-flash", "moonshotai/kimi-k3.1-pro")
+PENDING_MODELS = MODELS[1:]
 PROMPT = """Review the following independent synthetic functions against their contracts. Return only JSON {"findings":[{"case":"CASE_ID","line":1,"kind":"logic"}]}. Allowed kinds: logic,bounds,race,overflow,validation,other. Do not include prose. Some functions may be correct. At most 8 distinct findings.
 
 A Python: contract accepts integer value if and only if low <= value <= high, assuming low <= high.
@@ -99,14 +100,21 @@ def evaluate(model,response):
     except (KeyError,TypeError,IndexError,AttributeError):
         return {"status":"invalid_response"}
 
-def qualify(key,send=request):
+def qualify(key,send=request,models=PENDING_MODELS):
     if not key or os.environ.get("FREE_PLAN_CONFIRMED")!="true": return 1
+    if models not in (PENDING_MODELS, MODELS): return 1
     all_valid=True
-    for model in MODELS:
+    for model in models:
         start=time.monotonic()
         try: result=evaluate(model,send(model,key))
+        except TimeoutError:
+            result={"status":"transport_failure","error_class":"timeout"}
+        except ssl.SSLError:
+            result={"status":"transport_failure","error_class":"tls"}
+        except (OSError,http.client.HTTPException):
+            result={"status":"transport_failure","error_class":"network_or_http"}
         except Exception:
-            result={"status":"transport_failure"}
+            result={"status":"transport_failure","error_class":"unclassified"}
         print("NIM_RESULT",json.dumps({"requested_model":model,"elapsed_s":round(time.monotonic()-start,3),**result}),flush=True)
         # Only a metered truncation or format failure can continue to the next distinct model.
         # Never retry a failed model; stop on access, quota, transport or unknown termination.
@@ -136,7 +144,7 @@ class Tests(unittest.TestCase):
         calls=[]
         with patch.dict(os.environ,{"FREE_PLAN_CONFIRMED":"true"}):
             self.assertEqual(qualify("synthetic",lambda m,k: calls.append(m) or {"http":403}),1)
-        self.assertEqual(calls,[MODELS[0]])
+        self.assertEqual(calls,[PENDING_MODELS[0]])
     def test_truncation_continues_without_retry(self):
         from unittest.mock import patch
         calls=[]
@@ -144,7 +152,7 @@ class Tests(unittest.TestCase):
             calls.append(m)
             return {"http":200,"body":{"model":m,"choices":[{"finish_reason":"length" if m==MODELS[0] else "stop","message":{"content":'{"findings":[]}'}}],"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}}
         with patch.dict(os.environ,{"FREE_PLAN_CONFIRMED":"true"}):
-            self.assertEqual(qualify("synthetic",send),1)
+            self.assertEqual(qualify("synthetic",send,models=MODELS),1)
         self.assertEqual(calls,list(MODELS))
     def test_missing_usage_stops(self):
         from unittest.mock import patch
@@ -154,7 +162,27 @@ class Tests(unittest.TestCase):
             return {"http":200,"body":{"model":m,"choices":[{"finish_reason":"length","message":{"content":""}}]}}
         with patch.dict(os.environ,{"FREE_PLAN_CONFIRMED":"true"}):
             self.assertEqual(qualify("synthetic",send),1)
-        self.assertEqual(calls,[MODELS[0]])
+        self.assertEqual(calls,[PENDING_MODELS[0]])
+    def test_pending_only(self):
+        from unittest.mock import patch
+        calls=[]
+        def send(m,k):
+            calls.append(m)
+            return {"http":200,"body":{"model":m,"choices":[{"finish_reason":"stop","message":{"content":'{"findings":[]}'}}],"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}}
+        with patch.dict(os.environ,{"FREE_PLAN_CONFIRMED":"true"}):
+            self.assertEqual(qualify("synthetic",send),0)
+            self.assertEqual(qualify("synthetic",send,models=("other",)),1)
+        self.assertEqual(calls,list(PENDING_MODELS))
+        self.assertNotIn(MODELS[0],calls)
+    def test_transport_timeout_stops(self):
+        from unittest.mock import patch
+        calls=[]
+        def send(m,k):
+            calls.append(m)
+            raise TimeoutError()
+        with patch.dict(os.environ,{"FREE_PLAN_CONFIRMED":"true"}):
+            self.assertEqual(qualify("synthetic",send),1)
+        self.assertEqual(calls,[PENDING_MODELS[0]])
     def test_valid_response(self):
         m=MODELS[0]
         b={"model":m,"choices":[{"finish_reason":"stop","message":{"content":'{"findings":[]}'}}],"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}
