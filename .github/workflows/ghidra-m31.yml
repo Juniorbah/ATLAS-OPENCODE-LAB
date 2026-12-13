@@ -96,9 +96,25 @@ jobs:
           gid="$(id -g)"
           [[ "$uid" != 0 ]]
           # A new network namespace has no attached external interface.
-          sudo unshare --net -- setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs env -i PATH=/usr/bin:/bin HOME="$lab/home" bash -c 'test "$(id -u)" != 0 && test "$(ls /sys/class/net | wc -l)" = 1 && test -e /sys/class/net/lo'
+          ip_bin="$(command -v ip)"
+          export M31_HOST_NETNS="$(readlink /proc/self/ns/net)"
           for kind in named stripped; do
-            timeout -k 5s 120s sudo unshare --net -- setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs env -i HOME="$lab/home" USER=runner LOGNAME=runner JAVA_HOME="$JAVA_HOME_25_X64" PATH="$JAVA_HOME_25_X64/bin:/usr/bin:/bin" "$lab/ghidra_12.2_PUBLIC/support/analyzeHeadless" "$lab/projects" "atlas_$kind" -import "$lab/$kind.elf" -readOnly -analysisTimeoutPerFile 60 -scriptPath "$lab/scripts" -postScript AtlasEvidence.java "$kind" "$name1" "$addr1" "$name2" "$addr2" > "$kind.log" 2>&1 || { tail -n 50 "$kind.log"; exit 1; }
+            timeout -k 5s 120s sudo unshare --net -- setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs env -i HOME="$lab/home" USER=runner LOGNAME=runner JAVA_HOME="$JAVA_HOME_25_X64" PATH="$JAVA_HOME_25_X64/bin:/usr/sbin:/usr/bin:/bin" M31_HOST_NETNS="$M31_HOST_NETNS" M31_IP="$ip_bin" bash -c 'set -euo pipefail; test "$(id -u)" != 0; test "$(readlink /proc/self/ns/net)" != "$M31_HOST_NETNS"; "$M31_IP" -j link | python3 -c "import json,sys; assert [x[\"ifname\"] for x in json.load(sys.stdin)] == [\"lo\"]"; echo M31_ISOLATION_PASS; exec "$@"' bash "$lab/ghidra_12.2_PUBLIC/support/analyzeHeadless" "$lab/projects" "atlas_$kind" -import "$lab/$kind.elf" -readOnly -analysisTimeoutPerFile 60 -scriptPath "$lab/scripts" -postScript AtlasEvidence.java "$kind" "$name1" "$addr1" "$name2" "$addr2" > "$kind.log" 2>&1 || { tail -n 50 "$kind.log"; exit 1; }
+            grep -q '^M31_ISOLATION_PASS "$kind.log"
+          done
+          python3 - <<'PY'
+          import pathlib,re
+          refs=dict(line.split() for line in pathlib.Path("reference.txt").read_text().splitlines())
+          for kind in ("named","stripped"):
+              log=pathlib.Path(kind+".log").read_text()
+              observed=re.findall(r"M31_FUNCTION "+kind+r" (atlas_\w+) ([0-9a-f]+) decompiled",log)
+              assert len(observed)==2
+              assert {n:int(a,16) for n,a in observed}=={n:int(a,16) for n,a in refs.items()}
+              assert "M31_SCRIPT_PASS "+kind in log
+          print("M31_RESULT named=2 stripped=2 decompiled=4 real_provider_calls=0")
+          PY
+          sha256sum -c fixture.sha256
+ "$kind.log"
             grep -E 'M31_FUNCTION|M31_SCRIPT_PASS' "$kind.log"
           done
           python3 - <<'PY'
