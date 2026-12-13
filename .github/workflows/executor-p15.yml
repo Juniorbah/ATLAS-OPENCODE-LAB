@@ -1,0 +1,29 @@
+name: P1.5 One-shot catalog executor tests
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/executor-p15.yml']
+permissions: {}
+jobs:
+  executor:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify exact sources and execute mock tests without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$(mktemp -d)"
+          trap 'rm -rf "$lab"' EXIT
+          cd "$lab"
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/2901555aae4e0dfaa1285c5e717df576e03255f6/prototype/review-gateway/route.mjs' -o 'route.mjs'
+          [[ "$(git hash-object 'route.mjs')" == 'fa29df3db29ef6695016e219bdc6f3fb2029554e' ]]
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/2901555aae4e0dfaa1285c5e717df576e03255f6/prototype/review-gateway/catalog.mjs' -o 'catalog.mjs'
+          [[ "$(git hash-object 'catalog.mjs')" == 'ce3a243eabc5cca848d451d00a3beda074978535' ]]
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/2901555aae4e0dfaa1285c5e717df576e03255f6/prototype/review-gateway/executor.mjs' -o 'executor.mjs'
+          [[ "$(git hash-object 'executor.mjs')" == 'f95b72d6a4a3026bc30727caf79607dbb89f2e9a' ]]
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/2901555aae4e0dfaa1285c5e717df576e03255f6/prototype/review-gateway/executor.test.mjs' -o 'executor.test.mjs'
+          [[ "$(git hash-object 'executor.test.mjs')" == '3625be02fefc37e6061434b18b78327f56be3318' ]]
+          node executor.test.mjs
