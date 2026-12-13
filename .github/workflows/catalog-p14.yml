@@ -1,0 +1,25 @@
+name: P1.4 Approved synthetic catalog integration
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/catalog-p14.yml']
+permissions: {}
+jobs:
+  catalog:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify exact published files and run offline catalog tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/c4783b89e507f38c90c5cf60da2a3703cb990a33/prototype/review-gateway/route.mjs' -o 'route.mjs'
+          [[ "$(git hash-object 'route.mjs')" == 'fa29df3db29ef6695016e219bdc6f3fb2029554e' ]]
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/c4783b89e507f38c90c5cf60da2a3703cb990a33/prototype/review-gateway/catalog.mjs' -o 'catalog.mjs'
+          [[ "$(git hash-object 'catalog.mjs')" == 'ce3a243eabc5cca848d451d00a3beda074978535' ]]
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/c4783b89e507f38c90c5cf60da2a3703cb990a33/prototype/review-gateway/catalog.test.mjs' -o 'catalog.test.mjs'
+          [[ "$(git hash-object 'catalog.test.mjs')" == '6c5a95cbed0435a1da717da7dbb98ff263d51bd6' ]]
+          node catalog.test.mjs
