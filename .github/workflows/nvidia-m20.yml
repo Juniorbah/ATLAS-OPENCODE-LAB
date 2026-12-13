@@ -25,14 +25,14 @@ jobs:
         run: |
           set -euo pipefail
           cd "$(mktemp -d)"
-          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/f5b830c4d147bd572aba7c9206bdc3559d0f5270/prototype/provider-qualification/nvidia_probe.py' -o probe.py
-          [[ "$(git hash-object probe.py)" == '9ab7ba615add6574bca2e24181305f96d33b2841' ]]
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/254aea29b2d96cb4daf251218a536a5fe00098bc/prototype/provider-qualification/nvidia_probe.py' -o probe.py
+          [[ "$(git hash-object probe.py)" == 'a890385f88d441620d2a07e91b3d41b755a0ee7e' ]]
           python3 -I probe.py --test
   live:
     needs: offline
     if: github.event_name == 'workflow_dispatch' && github.actor == 'Juniorbah' && github.run_attempt == 1 && inputs.free_plan_confirmed == true
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
       - name: Fetch exact source without credentials
         shell: bash
@@ -41,8 +41,8 @@ jobs:
           umask 077
           mkdir "$RUNNER_TEMP/nvidia-m20"
           cd "$RUNNER_TEMP/nvidia-m20"
-          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/f5b830c4d147bd572aba7c9206bdc3559d0f5270/prototype/provider-qualification/nvidia_probe.py' -o probe.py
-          [[ "$(git hash-object probe.py)" == '9ab7ba615add6574bca2e24181305f96d33b2841' ]]
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/254aea29b2d96cb4daf251218a536a5fe00098bc/prototype/provider-qualification/nvidia_probe.py' -o probe.py
+          [[ "$(git hash-object probe.py)" == 'a890385f88d441620d2a07e91b3d41b755a0ee7e' ]]
       - name: At most three fixed synthetic reviews with no paid fallback
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
@@ -52,4 +52,4 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/nvidia-m20"
           [[ -n "${NVIDIA_API_KEY:-}" ]] || { echo "Missing NVIDIA_API_KEY repository secret"; exit 1; }
-          timeout -k 3s 160s python3 -I probe.py --live
+          timeout -k 3s 210s python3 -I probe.py --live
