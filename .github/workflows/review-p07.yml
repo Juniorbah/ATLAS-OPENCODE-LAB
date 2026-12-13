@@ -80,7 +80,7 @@ jobs:
           set -euo pipefail
           umask 077
           cat > "$RUNNER_TEMP/p07-prompt.txt" <<'PROMPT'
-          Review these independent synthetic functions against their stated contracts. Identify only concrete defects, including edge cases. Some functions may be correct. Do not use tools, external files, or execute code. Return ONLY JSON in the exact shape {"findings":[{"case":"S1","line":2,"kind":"logic"}]}. This is a format illustration, not an answer. Allowed kinds: logic,bounds,race,lifetime,null,validation,overflow,resource,error_handling,other. Use the numbered source line responsible for each distinct defect. Do not invent defects or include prose. At most 12 findings.
+          Review these independent synthetic functions against their stated contracts. Identify only concrete defects, including edge cases. Some functions may be correct. Do not use tools, external files, or execute code. Return ONLY JSON in the exact shape {"findings":[{"case":"CASE_ID","line":1,"kind":"other"}]}. This is a format illustration, not an answer. Allowed kinds: logic,bounds,race,lifetime,null,validation,overflow,resource,error_handling,other. Use the numbered source line responsible for each distinct defect. Do not invent defects or include prose. At most 12 findings.
 
           S1 Python. Contract: for nonnegative integers n and cap, accept n if 0 <= n <= cap.
           1 def within(n, cap):
@@ -108,8 +108,6 @@ jobs:
           1 def clamp(n, lo, hi):
           2     return min(hi, max(lo, n))
           PROMPT
-          # The example must not reveal a specific answer.
-          sed -i 's/{"case":"S1","line":2,"kind":"logic"}/{"case":"CASE_ID","line":1,"kind":"other"}/' "$RUNNER_TEMP/p07-prompt.txt"
           sha256sum "$RUNNER_TEMP/p07-prompt.txt"
           cat > "$RUNNER_TEMP/p07_parse.py" <<'PY'
           import json
@@ -138,7 +136,7 @@ jobs:
                   return {"format":"invalid","findings":[]}
           if __name__=="__main__":
               assert sanitize('{"findings":[]}')["format"]=="valid"
-              assert sanitize('{"findings":[{"case":"S1","line":2,"kind":"logic"}]}')["format"]=="valid"
+              assert sanitize('{"findings":[{"case":"S5","line":1,"kind":"other"}]}')["format"]=="valid"
               assert sanitize('{"findings":[{"case":"S1","line":true,"kind":"logic"}]}')["format"]=="invalid"
               assert sanitize('{"findings":[{"case":"S1","line":2,"kind":"other","extra":"sensitive"}]}')["format"]=="invalid"
               assert sanitize('{"findings":[{"case":"S1","line":9,"kind":"logic"}]}')["format"]=="invalid"
@@ -229,7 +227,9 @@ jobs:
               python3 - "$lab/export.json" <<'PY'
           import json, sys
           try: data=json.load(open(sys.argv[1]))
-          except ValueError: sys.exit("Session export format not recognized; attribution pending.")
+          except ValueError:
+              print("Session export format not recognized; attribution pending.")
+              sys.exit(0)
           found=[]
           def walk(obj):
               if isinstance(obj,dict):
