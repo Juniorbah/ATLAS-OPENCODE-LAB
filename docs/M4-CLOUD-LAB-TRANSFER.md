@@ -35,3 +35,6 @@ Return to the existing product repository and its latest canonical checkpoint. R
 
 ## Outstanding
 REA dependency gate result pending at drafting; subsequent runtime and MCP verification not performed. Groq quota, Kimi availability, GLM deferred and GPT-OSS benchmark incomplete. External live protected tool loops, global quota enforcement, actual Windows product runtime, production data governance and proof of incremental value remain unresolved. These are not prerequisites for continuing product engineering using already qualified tools.
+
+## Latest status
+Run 49170130878 failed before dependency resolution because npm rejects loading /dev/null as both user and global configuration. Node v22.23.5 was observed. The registry-signature and vulnerability steps did not run. Fixed distinct empty configuration paths in ee120c84ce03e2b6a3afb9ed60a390ff87907104; no corrected-run result yet verified. REA/MCP remain deferred and nonblocking. Do not claim successful installation, audit or runtime integration.
