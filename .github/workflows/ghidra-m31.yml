@@ -1,0 +1,115 @@
+name: M3.1 Ghidra Headless synthetic qualification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ghidra-m31.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: atlas-ghidra-m31
+  cancel-in-progress: false
+jobs:
+  headless:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Verify release and build owned synthetic fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/m31"
+          mkdir -p "$lab"/{scripts,home,projects}
+          cd "$lab"
+          test -x "$JAVA_HOME_25_X64/bin/java"
+          "$JAVA_HOME_25_X64/bin/java" -version
+          curl -fsSL --max-time 180 'https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip' -o ghidra.zip
+          echo '2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67  ghidra.zip' | sha256sum -c -
+          unzip -q ghidra.zip
+          cat > fixture.c <<'C'
+          #include <assert.h>
+          __attribute__((noinline)) int atlas_clamp(int v) {
+              if (v < 0) return 0;
+              if (v > 10) return 10;
+              return v;
+          }
+          __attribute__((noinline)) int atlas_add(int a, int b) {
+              return a + b;
+          }
+          int main(void) {
+              assert(atlas_clamp(-1)==0);
+              assert(atlas_clamp(7)==7);
+              assert(atlas_clamp(11)==10);
+              assert(atlas_add(3,4)==7);
+              return 0;
+          }
+          C
+          gcc -O0 -g -fno-pie -no-pie -Wall -Wextra -Werror fixture.c -o named.elf
+          ./named.elf
+          cp named.elf stripped.elf
+          strip --strip-all stripped.elf
+          file named.elf stripped.elf
+          if nm stripped.elf 2>/dev/null | grep -q 'atlas_clamp'; then exit 1; fi
+          nm --defined-only named.elf | awk '$3=="atlas_clamp" || $3=="atlas_add" {print $3,$1}' > reference.txt
+          [[ "$(wc -l < reference.txt)" == 2 ]]
+          sha256sum named.elf stripped.elf > fixture.sha256
+          chmod 0444 named.elf stripped.elf
+          cat > scripts/AtlasEvidence.java <<'JAVA'
+          import ghidra.app.script.GhidraScript;
+          import ghidra.app.decompiler.DecompInterface;
+          import ghidra.app.decompiler.DecompileResults;
+          import ghidra.program.model.listing.Function;
+          public class AtlasEvidence extends GhidraScript {
+              @Override
+              public void run() throws Exception {
+                  String[] args = getScriptArgs();
+                  if (args.length != 5) throw new IllegalArgumentException("expected fixture kind and two name/address pairs");
+                  DecompInterface d = new DecompInterface();
+                  try {
+                      if (!d.openProgram(currentProgram)) throw new Exception("decompiler open failed");
+                      for (int i=1; i<args.length; i+=2) {
+                          long addr = Long.parseUnsignedLong(args[i+1],16);
+                          Function f = currentProgram.getFunctionManager().getFunctionAt(toAddr(addr));
+                          if (f==null) throw new Exception("reference function not recovered: "+args[i]);
+                          if (args[0].equals("named") && !f.getName().equals(args[i])) throw new Exception("symbol mismatch");
+                          DecompileResults r = d.decompileFunction(f,20,monitor);
+                          if (!r.decompileCompleted() || r.getDecompiledFunction()==null ||
+                              r.getDecompiledFunction().getC().trim().isEmpty()) throw new Exception("decompilation failed");
+                          println("M31_FUNCTION "+args[0]+" "+args[i]+" "+Long.toHexString(addr)+" decompiled");
+                      }
+                      println("M31_SCRIPT_PASS "+args[0]);
+                  } finally { d.dispose(); }
+              }
+          }
+          JAVA
+          echo "M31_RELEASE_CHECKSUM_PASS"
+      - name: Analyze both ELF fixtures as non-root without network
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/m31"
+          cd "$lab"
+          mapfile -t refs < reference.txt
+          read -r name1 addr1 <<< "${refs[0]}"
+          read -r name2 addr2 <<< "${refs[1]}"
+          uid="$(id -u)"
+          gid="$(id -g)"
+          [[ "$uid" != 0 ]]
+          # A new network namespace has no attached external interface.
+          sudo unshare --net -- setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs env -i PATH=/usr/bin:/bin HOME="$lab/home" bash -c 'test "$(id -u)" != 0 && test "$(ls /sys/class/net | wc -l)" = 1 && test -e /sys/class/net/lo'
+          for kind in named stripped; do
+            timeout -k 5s 120s sudo unshare --net -- setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs env -i HOME="$lab/home" USER=runner LOGNAME=runner JAVA_HOME="$JAVA_HOME_25_X64" PATH="$JAVA_HOME_25_X64/bin:/usr/bin:/bin" "$lab/ghidra_12.2_PUBLIC/support/analyzeHeadless" "$lab/projects" "atlas_$kind" -import "$lab/$kind.elf" -readOnly -analysisTimeoutPerFile 60 -scriptPath "$lab/scripts" -postScript AtlasEvidence.java "$kind" "$name1" "$addr1" "$name2" "$addr2" > "$kind.log" 2>&1 || { tail -n 50 "$kind.log"; exit 1; }
+            grep -E 'M31_FUNCTION|M31_SCRIPT_PASS' "$kind.log"
+          done
+          python3 - <<'PY'
+          import pathlib,re
+          refs=dict(line.split() for line in pathlib.Path("reference.txt").read_text().splitlines())
+          for kind in ("named","stripped"):
+              log=pathlib.Path(kind+".log").read_text()
+              observed=re.findall(r"M31_FUNCTION "+kind+r" (atlas_\w+) ([0-9a-f]+) decompiled",log)
+              assert len(observed)==2
+              assert {n:int(a,16) for n,a in observed}=={n:int(a,16) for n,a in refs.items()}
+              assert "M31_SCRIPT_PASS "+kind in log
+          print("M31_RESULT named=2 stripped=2 decompiled=4 real_provider_calls=0")
+          PY
+          sha256sum -c fixture.sha256
