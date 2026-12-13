@@ -1,0 +1,247 @@
+name: P0.7 Synthetic review pilot - SDK vs OpenCode
+on:
+  workflow_dispatch:
+    inputs:
+      free_plan_confirmed:
+        description: 'Confirm Groq Free plan, no paid billing, and exposed keys revoked'
+        required: true
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: atlas-groq-review-pilot
+  cancel-in-progress: false
+jobs:
+  smoke:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.actor == 'Juniorbah' && github.run_attempt == 1 && inputs.free_plan_confirmed == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Prepare verified OpenCode without provider credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          lab="$RUNNER_TEMP/opencode-p06"
+          mkdir -p "$lab/home" "$lab/config/opencode" "$lab/data" "$lab/cache" "$lab/project"
+          cd "$lab"
+          python3 - <<'PY'
+          import hashlib, pathlib, shutil, tarfile, urllib.request
+          url = "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64-baseline.tar.gz"
+          expected = "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
+          with urllib.request.urlopen(url, timeout=30) as r, open("release.tar.gz", "wb") as f:
+              shutil.copyfileobj(r, f)
+          with open("release.tar.gz", "rb") as f:
+              assert hashlib.file_digest(f, "sha256").hexdigest() == expected, "Release hash mismatch"
+          with tarfile.open("release.tar.gz", "r:gz") as t:
+              members = [m for m in t.getmembers() if m.isfile() and pathlib.PurePosixPath(m.name).name == "opencode"]
+              assert len(members) == 1 and members[0].size < 500_000_000
+              with t.extractfile(members[0]) as src, open("opencode", "wb") as dst:
+                  shutil.copyfileobj(src, dst)
+          pathlib.Path("opencode").chmod(0o500)
+          print("PASS: same release digest as P0.4")
+          PY
+          cat > "$lab/project/opencode.json" <<'JSON'
+          {
+            "model": "groq/qwen/qwen3.8-27b",
+            "agents": {"title": {"model": "groq/qwen/qwen3.8-27b"}},
+            "permissions": [{"action":"*","resource":"*","effect":"deny"}],
+            "policies": [
+              {"action":"provider.use","resource":"*","effect":"deny"},
+              {"action":"provider.use","resource":"groq","effect":"allow"},
+              {"action":"tool.use","resource":"*","effect":"deny"},
+              {"action":"mcp.use","resource":"*","effect":"deny"},
+              {"action":"skill.use","resource":"*","effect":"deny"},
+              {"action":"plugin.use","resource":"*","effect":"deny"},
+              {"action":"websearch.use","resource":"*","effect":"deny"}
+            ]
+          }
+          JSON
+          cp "$lab/project/opencode.json" "$lab/config/opencode/opencode.json"
+          cd "$lab/project"
+          clean=(env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$lab/home" XDG_CONFIG_HOME="$lab/config" XDG_DATA_HOME="$lab/data" XDG_CACHE_HOME="$lab/cache" LANG=C.UTF-8 CI=true)
+          version="$( "${clean[@]}" timeout -k 2s 15s "$lab/opencode" --version )"
+          [[ "$version" == *2.5.1* ]]
+          echo "$version"
+          "${clean[@]}" timeout -k 2s 15s "$lab/opencode" run --help > "$lab/help.txt"
+          grep -q -- '--standalone' "$lab/help.txt"
+          grep -q -- '--format' "$lab/help.txt"
+      - name: Install pinned official SDK without provider credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/groq-lab"
+          "$RUNNER_TEMP/groq-lab/bin/python" -m pip --isolated --disable-pip-version-check install --index-url https://pypi.org/simple --only-binary=:all: --no-cache-dir --retries 0 --timeout 20 'groq==1.7.0'
+          "$RUNNER_TEMP/groq-lab/bin/python" -m pip check
+          "$RUNNER_TEMP/groq-lab/bin/python" -c 'import groq; assert groq.__version__ == "1.7.0"; print("Official SDK:", groq.__version__)'
+      - name: Prepare identical public synthetic input and strict output parser
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/p07-prompt.txt" <<'PROMPT'
+          Review these independent synthetic functions against their stated contracts. Identify only concrete defects, including edge cases. Some functions may be correct. Do not use tools, external files, or execute code. Return ONLY JSON in the exact shape {"findings":[{"case":"S1","line":2,"kind":"logic"}]}. This is a format illustration, not an answer. Allowed kinds: logic,bounds,race,lifetime,null,validation,overflow,resource,error_handling,other. Use the numbered source line responsible for each distinct defect. Do not invent defects or include prose. At most 12 findings.
+
+          S1 Python. Contract: for nonnegative integers n and cap, accept n if 0 <= n <= cap.
+          1 def within(n, cap):
+          2     return 0 <= n < cap
+
+          S2 C++. Contract: return -1 for an empty vector; otherwise its first integer.
+          1 #include <vector>
+          2 int first(const std::vector<int>& v) {
+          3     return v[0];
+          4 }
+
+          S3 Rust. Contract: concurrent callers each increment a shared counter exactly once; no overflow in the workload.
+          1 use std::sync::atomic::{AtomicU64, Ordering};
+          2 fn bump(c: &AtomicU64) {
+          3     let n = c.load(Ordering::SeqCst);
+          4     c.store(n + 1, Ordering::SeqCst);
+          5 }
+
+          S4 Lua 5.1. Contract: flag is integer 0 or 1; return true only for 1, false for 0.
+          1 local function enabled(flag)
+          2     return not not flag
+          3 end
+
+          S5 Python. Contract: integer n, lo, hi with lo <= hi; clamp n to inclusive interval.
+          1 def clamp(n, lo, hi):
+          2     return min(hi, max(lo, n))
+          PROMPT
+          # The example must not reveal a specific answer.
+          sed -i 's/{"case":"S1","line":2,"kind":"logic"}/{"case":"CASE_ID","line":1,"kind":"other"}/' "$RUNNER_TEMP/p07-prompt.txt"
+          sha256sum "$RUNNER_TEMP/p07-prompt.txt"
+          cat > "$RUNNER_TEMP/p07_parse.py" <<'PY'
+          import json
+          MAX_LINES = {"S1":2,"S2":4,"S3":5,"S4":3,"S5":2}
+          KINDS = {"logic","bounds","race","lifetime","null","validation","overflow","resource","error_handling","other"}
+          def sanitize(text):
+              if not isinstance(text,str) or len(text)>12000:
+                  return {"format":"invalid","findings":[]}
+              try:
+                  obj=json.loads(text)
+                  if not isinstance(obj,dict) or set(obj)!={"findings"}:
+                      raise ValueError
+                  raw=obj["findings"]
+                  if not isinstance(raw,list) or len(raw)>12:
+                      raise ValueError
+                  out=[]
+                  for item in raw:
+                      if not isinstance(item,dict) or set(item)!={"case","line","kind"}:
+                          raise ValueError
+                      case,line,kind=item["case"],item["line"],item["kind"]
+                      if not isinstance(case,str) or case not in MAX_LINES or type(line) is not int or not 1<=line<=MAX_LINES[case] or not isinstance(kind,str) or kind not in KINDS:
+                          raise ValueError
+                      out.append({"case":case,"line":line,"kind":kind})
+                  return {"format":"valid","findings":out}
+              except (ValueError,TypeError,KeyError):
+                  return {"format":"invalid","findings":[]}
+          if __name__=="__main__":
+              assert sanitize('{"findings":[]}')["format"]=="valid"
+              assert sanitize('{"findings":[{"case":"S1","line":2,"kind":"logic"}]}')["format"]=="valid"
+              assert sanitize('{"findings":[{"case":"S1","line":true,"kind":"logic"}]}')["format"]=="invalid"
+              assert sanitize('{"findings":[{"case":"S1","line":2,"kind":"other","extra":"sensitive"}]}')["format"]=="invalid"
+              assert sanitize('{"findings":[{"case":"S1","line":9,"kind":"logic"}]}')["format"]=="invalid"
+              print("PASS: output validator self-tests")
+          PY
+          python3 "$RUNNER_TEMP/p07_parse.py"
+      - name: Arm A - direct official Groq SDK
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          timeout -k 3s 45s "$RUNNER_TEMP/groq-lab/bin/python" - <<'PY'
+          import os, sys, time, json, groq
+          from p07_parse import sanitize
+          key=os.environ.get("GROQ_API_KEY","")
+          if not key: sys.exit("BLOCKED: missing secret")
+          model="qwen/qwen3.8-27b"
+          prompt=open("p07-prompt.txt").read()
+          started=time.monotonic()
+          try:
+              with groq.Groq(api_key=key,base_url="https://api.groq.com",max_retries=0,timeout=25.0) as client:
+                  raw=client.chat.completions.with_raw_response.create(model=model,messages=[{"role":"user","content":prompt}],max_completion_tokens=512,temperature=0.7,reasoning_effort="none")
+                  result=raw.parse()
+                  print("HTTP:",raw.status_code)
+          except groq.APIStatusError as exc:
+              print("HTTP error:",exc.status_code)
+              sys.exit("NO-GO: stop without retry")
+          except Exception as exc:
+              sys.exit("NO-GO: "+type(exc).__name__)
+          if result.model != model: sys.exit("NO-GO: unexpected model")
+          u=result.usage
+          print("P07_SDK",json.dumps({"model":model,"seconds":round(time.monotonic()-started,3),"input":u.prompt_tokens if u else None,"output":u.completion_tokens if u else None,"result":sanitize(result.choices[0].message.content)}))
+          PY
+      - name: Arm B - OpenCode same prompt and configured Groq model
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          lab="$RUNNER_TEMP/opencode-p06"
+          trap 'rm -rf "$lab"' EXIT
+          [[ -n "${GROQ_API_KEY:-}" ]] || exit 1
+          cd "$lab/project"
+          clean=(env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$lab/home" XDG_CONFIG_HOME="$lab/config" XDG_DATA_HOME="$lab/data" XDG_CACHE_HOME="$lab/cache" LANG=C.UTF-8 CI=true GROQ_API_KEY="$GROQ_API_KEY")
+          start="$(date +%s%N)"
+          set +e
+          "${clean[@]}" timeout -k 3s 45s "$lab/opencode" run --standalone --model groq/qwen/qwen3.8-27b --format json "$(cat "$RUNNER_TEMP/p07-prompt.txt")" > "$lab/response.jsonl" 2> "$lab/stderr.txt"
+          rc=$?
+          set -e
+          end="$(date +%s%N)"
+          cd "$RUNNER_TEMP"
+          python3 - "$lab/response.jsonl" "$rc" "$start" "$end" "$lab/session-id" <<'PY'
+          import json, re, sys
+          from p07_parse import sanitize
+          events=[]
+          for line in open(sys.argv[1]):
+              try:
+                  obj=json.loads(line)
+                  if isinstance(obj,dict): events.append(obj)
+              except ValueError: sys.exit("NO-GO: invalid JSONL")
+          texts, usage, ids = [], [], set()
+          for e in events:
+              p=e.get("part")
+              if not isinstance(p,dict): p={}
+              if e.get("type")=="error": sys.exit("NO-GO: CLI error; no retries")
+              if e.get("type") in {"tool_use","tool_call","tool_result"} or p.get("type") in {"tool","tool-call","tool-result"}: sys.exit("NO-GO: unexpected tool event")
+              if e.get("type")=="text":
+                  t=p.get("text",e.get("text"))
+                  if isinstance(t,str): texts.append(t)
+              if e.get("type")=="step_finish" and isinstance(p.get("tokens"),dict):
+                  usage.append({k:v for k,v in p["tokens"].items() if k in {"input","output","reasoning","total"} and type(v) in (int,float)})
+              sid=e.get("sessionID")
+              if isinstance(sid,str) and re.fullmatch(r"ses_[A-Za-z0-9_-]{1,100}",sid): ids.add(sid)
+          if int(sys.argv[2])!=0 or not texts: sys.exit("NO-GO: CLI did not finish with text")
+          if len(ids)==1: open(sys.argv[5],"w").write(next(iter(ids)))
+          print("P07_OPENCODE",json.dumps({"configured_model":"groq/qwen/qwen3.8-27b","seconds":round((int(sys.argv[4])-int(sys.argv[3]))/1e9,3),"usage":usage,"result":sanitize("".join(texts))}))
+          PY
+          # Optional local-only sanitized session export. Never print the transcript.
+          cd "$lab/project"
+          offline=(env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$lab/home" XDG_CONFIG_HOME="$lab/config" XDG_DATA_HOME="$lab/data" XDG_CACHE_HOME="$lab/cache" LANG=C.UTF-8 CI=true)
+          if [[ -s "$lab/session-id" ]] && "${offline[@]}" timeout -k 2s 10s "$lab/opencode" session export --help > "$lab/export-help" 2>/dev/null && grep -q -- '--sanitize' "$lab/export-help"; then
+            flags=()
+            if grep -q -- '--standalone' "$lab/export-help"; then flags+=(--standalone); fi
+            if "${offline[@]}" timeout -k 2s 15s "$lab/opencode" session export "$(cat "$lab/session-id")" --sanitize "${flags[@]}" > "$lab/export.json" 2>/dev/null; then
+              python3 - "$lab/export.json" <<'PY'
+          import json, sys
+          try: data=json.load(open(sys.argv[1]))
+          except ValueError: sys.exit("Session export format not recognized; attribution pending.")
+          found=[]
+          def walk(obj):
+              if isinstance(obj,dict):
+                  if obj.get("role")=="assistant" or obj.get("type")=="assistant":
+                      m=obj.get("model",obj)
+                      if isinstance(m,dict):
+                          found.append(m.get("providerID")=="groq" and m.get("modelID",m.get("id"))=="qwen/qwen3.8-27b")
+                  for v in obj.values(): walk(v)
+              elif isinstance(obj,list):
+                  for v in obj: walk(v)
+          walk(data)
+          print("P07_LOCAL_ROUTE_METADATA",json.dumps({"assistant_records":len(found),"all_match":bool(found) and all(found)}))
+          PY
+            else echo "Local session export unavailable; attribution pending."; fi
+          else echo "Local session export not supported; attribution pending."; fi
