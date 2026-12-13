@@ -1,0 +1,55 @@
+name: M2.0 NVIDIA model qualification
+on:
+  workflow_dispatch:
+    inputs:
+      free_plan_confirmed:
+        description: 'Confirm NVIDIA free prototype access, no paid billing, and no private inputs'
+        required: true
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['.github/workflows/nvidia-m20.yml']
+permissions: {}
+concurrency:
+  group: atlas-nvidia-qualification
+  cancel-in-progress: false
+jobs:
+  offline:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Run synthetic contract tests without provider credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/f5b830c4d147bd572aba7c9206bdc3559d0f5270/prototype/provider-qualification/nvidia_probe.py' -o probe.py
+          [[ "$(git hash-object probe.py)" == '9ab7ba615add6574bca2e24181305f96d33b2841' ]]
+          python3 -I probe.py --test
+  live:
+    needs: offline
+    if: github.event_name == 'workflow_dispatch' && github.actor == 'Juniorbah' && github.run_attempt == 1 && inputs.free_plan_confirmed == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Fetch exact source without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/nvidia-m20"
+          cd "$RUNNER_TEMP/nvidia-m20"
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/f5b830c4d147bd572aba7c9206bdc3559d0f5270/prototype/provider-qualification/nvidia_probe.py' -o probe.py
+          [[ "$(git hash-object probe.py)" == '9ab7ba615add6574bca2e24181305f96d33b2841' ]]
+      - name: At most three fixed synthetic reviews with no paid fallback
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          FREE_PLAN_CONFIRMED: ${{ inputs.free_plan_confirmed }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/nvidia-m20"
+          [[ -n "${NVIDIA_API_KEY:-}" ]] || { echo "Missing NVIDIA_API_KEY repository secret"; exit 1; }
+          timeout -k 3s 160s python3 -I probe.py --live
