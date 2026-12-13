@@ -1,0 +1,69 @@
+name: M3.2 REA static-only supply chain preflight
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rea-m32.yml']
+permissions: {}
+concurrency:
+  group: atlas-rea-m32
+  cancel-in-progress: false
+jobs:
+  preflight:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Resolve exact REA package without executing package code
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/m32"
+          mkdir -p "$lab/home"
+          cd "$lab"
+          export HOME="$lab/home" NPM_CONFIG_USERCONFIG=/dev/null NPM_CONFIG_GLOBALCONFIG=/dev/null
+          node --version
+          npm --version
+          node -e 'const [a,b,c]=process.versions.node.split(".").map(Number); if(!((a===22&&(b>23||b===23&&c>=4))||(a===24&&(b>22||b===22&&c>=1))||(a===26&&(b>12||b===12&&c>=1))||a>26))process.exit(1)'
+          printf '%s\n' '{"name":"atlas-rea-static-preflight","version":"0.0.0","private":true,"dependencies":{"rea-agents":"7.1.0"}}' > package.json
+          export npm_config_registry=https://registry.npmjs.org/ npm_config_ignore_scripts=true npm_config_fund=false npm_config_audit=false npm_config_fetch_retries=0 npm_config_fetch_timeout=25000
+          npm install --package-lock-only --omit=optional --ignore-scripts --no-audit --no-fund
+          node - <<'JS'
+          const l=require("./package-lock.json");
+          const p=l.packages["node_modules/rea-agents"];
+          if(!p||p.version!=="7.1.0"||!/^sha512-[A-Za-z0-9+/=]+$/.test(p.integrity)||!p.resolved.startsWith("https://registry.npmjs.org/rea-agents/-/"))process.exit(1);
+          console.log("M32_RESOLVED",JSON.stringify({version:p.version,integrity:p.integrity,lockEntries:Object.keys(l.packages).length}));
+          for(const [name,x] of Object.entries(l.packages)){
+            if(!name)continue;
+            if(!x.resolved?.startsWith("https://registry.npmjs.org/")||!/^sha(512|1)-/.test(x.integrity||""))throw Error("unexpected registry or integrity");
+          }
+          JS
+          sha256sum package-lock.json
+          npm ci --omit=optional --ignore-scripts --no-audit --no-fund
+          test "$(node -p 'require("./node_modules/rea-agents/package.json").version')" = 7.1.0
+          if find node_modules -type d -name frida -print -quit | grep -q .; then echo "M32_FRIDA_PRESENT"; exit 1; fi
+          echo "M32_OPTIONAL_FRIDA_ABSENT"
+      - name: Verify registry signatures and check known vulnerabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/m32"
+          cd "$lab"
+          export HOME="$lab/home" NPM_CONFIG_USERCONFIG=/dev/null NPM_CONFIG_GLOBALCONFIG=/dev/null
+          export npm_config_registry=https://registry.npmjs.org/ npm_config_ignore_scripts=true npm_config_fund=false npm_config_fetch_retries=0 npm_config_fetch_timeout=25000
+          set +e
+          timeout -k 3s 90s npm audit signatures --omit=optional > signatures.log 2>&1
+          sig=$?
+          timeout -k 3s 60s npm audit --omit=optional --audit-level=high --json > audit.json 2>audit.err
+          audit=$?
+          set -e
+          python3 - "$sig" "$audit" <<'PY'
+          import json,pathlib,sys
+          try:
+              obj=json.loads(pathlib.Path("audit.json").read_text())
+              counts=obj["metadata"]["vulnerabilities"]
+              counts={k:counts[k] for k in ("low","moderate","high","critical","total")}
+          except (ValueError,KeyError,TypeError): counts=None
+          print("M32_PREFLIGHT",json.dumps({"signature_exit":int(sys.argv[1]),"audit_exit":int(sys.argv[2]),"vulnerabilities":counts,"package_code_executed":False,"real_provider_calls":0}))
+          assert int(sys.argv[1])==0 and int(sys.argv[2])==0 and counts is not None
+          assert counts["high"]==0 and counts["critical"]==0
+          PY
