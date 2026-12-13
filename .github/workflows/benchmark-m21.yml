@@ -1,0 +1,87 @@
+name: M2.1 Four-model comparative pilot
+on:
+  workflow_dispatch:
+    inputs:
+      free_plan_confirmed:
+        description: 'Confirm both providers are on free access, no paid billing, synthetic data only'
+        required: true
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['.github/workflows/benchmark-m21.yml']
+permissions: {}
+concurrency:
+  group: atlas-m21-benchmark
+  cancel-in-progress: false
+jobs:
+  offline:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify benchmark scoring without provider credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/31dcaecaf17e06629da3991eb265161a8d91c6bc/prototype/provider-qualification/benchmark_m21.py' -o benchmark.py
+          [[ "$(git hash-object benchmark.py)" == 'c97ec7dc7d2fa90866b0612d5a6027253f2488c9' ]]
+          python3 -I benchmark.py --test
+      - name: Reject manual run without explicit authorization
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CONFIRMED: ${{ inputs.free_plan_confirmed }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          [[ "$CONFIRMED" == true && "$ACTOR" == Juniorbah ]] || { echo "Manual free-access confirmation required"; exit 1; }
+  live:
+    needs: offline
+    if: github.event_name == 'workflow_dispatch' && github.actor == 'Juniorbah' && github.run_attempt == 1 && inputs.free_plan_confirmed == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - provider: groq
+            secret_name: GROQ_API_KEY
+          - provider: nvidia
+            secret_name: NVIDIA_API_KEY
+    steps:
+      - name: Prepare pinned source without credentials
+        env:
+          PROVIDER: ${{ matrix.provider }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/m21"
+          cd "$RUNNER_TEMP/m21"
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/31dcaecaf17e06629da3991eb265161a8d91c6bc/prototype/provider-qualification/benchmark_m21.py' -o benchmark.py
+          [[ "$(git hash-object benchmark.py)" == 'c97ec7dc7d2fa90866b0612d5a6027253f2488c9' ]]
+          if [[ "$PROVIDER" == groq ]]; then
+            python3 -m venv sdk
+            sdk/bin/python -m pip --isolated --disable-pip-version-check install --index-url https://pypi.org/simple --only-binary=:all: --no-cache-dir --retries 0 --timeout 20 'groq==1.7.0'
+            sdk/bin/python -m pip check
+          fi
+      - name: Run at most two distinct model requests
+        env:
+          PROVIDER: ${{ matrix.provider }}
+          API_KEY: ${{ secrets[matrix.secret_name] }}
+          FREE_PLAN_CONFIRMED: ${{ inputs.free_plan_confirmed }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/m21"
+          [[ -n "${API_KEY:-}" ]]
+          if [[ "$PROVIDER" == groq ]]; then
+            export GROQ_API_KEY="$API_KEY"
+            PYTHON=sdk/bin/python
+          else
+            export NVIDIA_API_KEY="$API_KEY"
+            PYTHON=python3
+          fi
+          unset API_KEY
+          timeout -k 3s 145s "$PYTHON" -I benchmark.py --live "$PROVIDER"
