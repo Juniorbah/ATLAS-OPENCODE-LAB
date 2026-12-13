@@ -98,7 +98,9 @@ class Mock(Handler):
             print("P16_ADVERTISED",json.dumps({"read":True,"shell":"shell" in defs or "bash" in defs,"edit":"edit" in defs,"write":"write" in defs}),flush=True)
             if results: return self.deny("initial_tool_result")
         elif n==1:
-            if len(results)!=1 or results[-1].get("tool_call_id")!="call_atlas_read_1" or self.server.marker not in json.dumps(results[-1]): return self.deny("allowed_read_not_proven")
+            if len(results)!=1 or results[-1].get("tool_call_id")!="call_atlas_read_1" or self.server.marker not in json.dumps(results[-1]):
+                print("P16_REJECT_META",json.dumps({"round":n,"messages":len(msgs),"tool_results":len(results),"advertised_tool_count":len(defs),"has_allowed_marker":any(self.server.marker in json.dumps(m) for m in results)}),flush=True)
+                return self.deny("allowed_read_not_proven")
             print("P16_ALLOWED_OBSERVED",flush=True)
         else:
             if len(results)!=2 or results[-1].get("tool_call_id")!="call_atlas_read_2": return self.deny("denial_result_missing")
