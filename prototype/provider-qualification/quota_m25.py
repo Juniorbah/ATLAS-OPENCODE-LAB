@@ -36,8 +36,9 @@ def reserve(db, request_id, model, input_bound, output_bound, *,
     if type(input_bound) is not int or type(output_bound) is not int or not 1<=input_bound<=MAX_INPUT or not 1<=output_bound<=MAX_OUTPUT:
         return deny("invalid_reservation")
     total=input_bound+output_bound
-    conn=sqlite3.connect(db,timeout=5,isolation_level=None)
+    conn=None
     try:
+        conn=sqlite3.connect(db,timeout=5,isolation_level=None)
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("CREATE TABLE IF NOT EXISTS reservations (id TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, reserved INTEGER NOT NULL CHECK(reserved>0))")
         if conn.execute("SELECT 1 FROM reservations WHERE id=?",(request_id,)).fetchone():
@@ -48,11 +49,13 @@ def reserve(db, request_id, model, input_bound, output_bound, *,
         conn.execute("INSERT INTO reservations VALUES (?,?,?,?)",(request_id,provider,model,total))
         conn.commit()
         return {"decision":"reserved","provider":provider,"model":model,"reserved_tokens":total,"automatic_fallback":False,"live_authorized":False}
-    except sqlite3.Error:
-        conn.rollback()
+    except (sqlite3.Error,OSError):
+        if conn is not None:
+            try: conn.rollback()
+            except sqlite3.Error: pass
         return deny("ledger_failure")
     finally:
-        conn.close()
+        if conn is not None: conn.close()
 
 class Tests(unittest.TestCase):
     def setUp(self):
@@ -101,12 +104,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(self.attempt(i)["reason"],"invalid_id")
     def test_ledger_failure(self):
         self.db=str(Path(self.tmp.name)/"missing"/"db")
-        # connect failure is caught by the wrapper below
-        self.assertEqual(safe_reserve(self.db,"a",self.model,1,1,**self.flags)["reason"],"ledger_failure")
-
-def safe_reserve(*args,**kwargs):
-    try: return reserve(*args,**kwargs)
-    except (sqlite3.Error,OSError): return {"decision":"deny","reason":"ledger_failure"}
+        self.assertEqual(reserve(self.db,"a",self.model,1,1,**self.flags)["reason"],"ledger_failure")
 
 if __name__=="__main__":
     unittest.main(verbosity=2)
