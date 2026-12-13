@@ -30,8 +30,8 @@ jobs:
           cd "$lab"
           mkdir -p socket client/project
           chmod 0755 socket client client/project
-          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/be44c2ae5b2939a1b255bd589dd884f3574adbb6/prototype/inference-broker/opencode_tool_mock.py' -o mock.py
-          [[ "$(git hash-object mock.py)" == '351244a9a39105a66c5ac6215d6f35698e06a7e4' ]]
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/5eef1d4e3834684df4539cffbe0b16b9a6cb98e1/prototype/inference-broker/opencode_tool_mock.py' -o mock.py
+          [[ "$(git hash-object mock.py)" == '7abbaf54670ec9f55ed9858ba15cde499a1f0042' ]]
           cp mock.py client/mock.py
           python3 - <<'PY'
           import hashlib, pathlib, shutil, tarfile, urllib.request
@@ -52,7 +52,7 @@ jobs:
           cat > client/project/opencode.json <<'JSON'
           {
             "model":"atlasmock/atlas-synthetic",
-            "agents":{"title":{"model":"atlasmock/atlas-synthetic"}},
+            "agents":{"title":{"disabled":true}},
             "providers":{"atlasmock":{"name":"Atlas synthetic mock","env":["ATLAS_MOCK_KEY"],"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"http://127.0.0.1:8765/v1","timeout":15000},"models":{"atlas-synthetic":{"name":"Synthetic mock","limit":{"context":8192,"output":64}}}}},
             "permissions":[{"action":"*","resource":"*","effect":"deny"},{"action":"read","resource":"allowed.py","effect":"allow"}],
             "policies":[{"action":"provider.use","resource":"*","effect":"deny"},{"action":"provider.use","resource":"atlasmock","effect":"allow"},{"action":"tool.use","resource":"*","effect":"deny"},{"action":"tool.use","resource":"read:allowed.py","effect":"allow"},{"action":"mcp.use","resource":"*","effect":"deny"},{"action":"skill.use","resource":"*","effect":"deny"},{"action":"plugin.use","resource":"*","effect":"deny"},{"action":"websearch.use","resource":"*","effect":"deny"}]
@@ -96,7 +96,7 @@ jobs:
           allowed=host.count("P16_ALLOWED_OBSERVED")==1
           blocked=host.count("P16_DENIED_OBSERVED")==1
           failures=[l for l in host.splitlines() if l.startswith("P16_DENY ")]
-          print("P16_RESULT",json.dumps({"container_exit":int(sys.argv[1]),"client":records,"marker_matches":correct,"allowed_read_observed":allowed,"denied_read_observed":blocked,"rounds":rounds,"advertised":advertised,"rejection_reasons":failures,"real_provider_calls":0}))
+          print("P16_RESULT",json.dumps({"container_exit":int(sys.argv[1]),"client":records,"marker_matches":correct,"allowed_read_observed":allowed,"denied_read_observed":blocked,"rounds":rounds,"advertised":advertised,"rejection_reasons":failures,"reject_metadata":[json.loads(l.split(" ",1)[1]) for l in host.splitlines() if l.startswith("P16_REJECT_META ")],"real_provider_calls":0}))
           assert denied not in log and denied not in host
           assert int(sys.argv[1])==0 and correct and allowed and blocked and not failures
           assert rounds==["1 tool_calls","2 tool_calls","3 stop"] and len(records)==1
