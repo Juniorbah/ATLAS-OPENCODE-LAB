@@ -1,0 +1,23 @@
+name: M2.5 Local batch quota controls
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/quota-m25.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  offline:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify pinned source and exercise SQLite reservations without keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$(mktemp -d)"
+          trap 'rm -rf "$lab"' EXIT
+          cd "$lab"
+          curl -fsSL --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/01fc8dd0280db5c498f90b7bdb99f70aaf81f49b/prototype/provider-qualification/quota_m25.py' -o quota.py
+          [[ "$(git hash-object quota.py)" == '2b743c4b86343fda9b3aefa64a0767448950623f' ]]
+          python3 -I quota.py
