@@ -1,13 +1,19 @@
 name: P0.5 Groq free-tier synthetic API smoke
 on:
   workflow_dispatch:
+    inputs:
+      free_plan_confirmed:
+        description: 'Confirm Groq Free plan, no paid billing, and exposed keys revoked'
+        required: true
+        type: boolean
+        default: false
 permissions: {}
 concurrency:
   group: groq-synthetic-smoke
   cancel-in-progress: false
 jobs:
   smoke:
-    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.actor == 'Juniorbah' && github.run_attempt == 1
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.actor == 'Juniorbah' && github.run_attempt == 1 && inputs.free_plan_confirmed == true
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -23,7 +29,7 @@ jobs:
           if not key:
               sys.exit("BLOCKED: configure a key from a Groq organization on the Free plan only.")
           model = "qwen/qwen3.8-27b"
-          payload = {"model": model, "messages": [{"role": "user", "content": "Synthetic smoke test. Calculate 17 + 25. Reply only with the decimal result."}], "max_completion_tokens": 256, "temperature": 0}
+          payload = {"model": model, "messages": [{"role": "user", "content": "Synthetic smoke test. Calculate 17 + 25. Reply only with the decimal result."}], "max_completion_tokens": 64, "temperature": 0.7, "reasoning_effort": "none"}
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):
                   return None
@@ -34,6 +40,8 @@ jobs:
               with opener.open(req, timeout=25) as response:
                   result = json.load(response)
                   print("HTTP:", response.status)
+                  for header in ("x-ratelimit-remaining-requests", "x-ratelimit-remaining-tokens"):
+                      print(header + ":", response.headers.get(header, "not supplied"))
           except urllib.error.HTTPError as exc:
               print("HTTP error:", exc.code, "Retry-After:", exc.headers.get("Retry-After", "not supplied"))
               sys.exit("NO-GO: stop without retry or paid fallback.")
