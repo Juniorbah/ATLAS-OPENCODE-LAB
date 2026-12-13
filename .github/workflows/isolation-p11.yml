@@ -1,0 +1,103 @@
+name: P1.1 Offline OS isolation qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/isolation-p11.yml']
+permissions: {}
+concurrency:
+  group: atlas-offline-isolation
+  cancel-in-progress: false
+jobs:
+  isolation:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify release and exercise offline isolation without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          lab="$(mktemp -d)"
+          cid=""
+          cleanup() {
+            if [[ -n "$cid" ]]; then docker rm -f "$cid" >/dev/null 2>&1 || true; fi
+            rm -rf "$lab"
+          }
+          trap cleanup EXIT
+          mkdir -p "$lab/mount"
+          cd "$lab"
+          python3 - <<'PY'
+          import hashlib, pathlib, shutil, tarfile, urllib.request
+          url="https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64-baseline.tar.gz"
+          expected="44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
+          with urllib.request.urlopen(url,timeout=30) as r, open("release.tar.gz","wb") as f:
+              shutil.copyfileobj(r,f)
+          with open("release.tar.gz","rb") as f:
+              assert hashlib.file_digest(f,"sha256").hexdigest()==expected,"Release hash mismatch"
+          with tarfile.open("release.tar.gz","r:gz") as t:
+              members=[m for m in t.getmembers() if m.isfile() and pathlib.PurePosixPath(m.name).name=="opencode"]
+              assert len(members)==1 and members[0].size<500_000_000
+              with t.extractfile(members[0]) as src,open("mount/opencode","wb") as dst:
+                  shutil.copyfileobj(src,dst)
+          pathlib.Path("mount/opencode").chmod(0o555)
+          print("PASS: previously verified OpenCode archive digest")
+          PY
+          chmod 0755 "$lab/mount"
+          printf '%s\n' 'SYNTHETIC_READ_CONTROL' > "$lab/mount/allowed.txt"
+          chmod 0666 "$lab/mount/allowed.txt"
+          printf '%s\n' 'SYNTHETIC_HOST_ONLY' > "$lab/host-only.txt"
+          before="$(sha256sum "$lab/mount/allowed.txt")"
+          # Resolve the official Ubuntu tag once and use its immutable digest for this run.
+          # No checkout, API keys, model requests or provider credentials.
+          docker pull --platform linux/amd64 docker.io/library/ubuntu:24.04
+          image="$(docker image inspect --format '{{index .RepoDigests 0}}' docker.io/library/ubuntu:24.04)"
+          [[ "$image" =~ ^(docker\.io/library/|library/)?ubuntu@sha256:[0-9a-f]{64}$ ]]
+          echo "Resolved base image: $image"
+          cid="$(docker create --pull never --platform linux/amd64 --network none --read-only --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --pids-limit 64 --memory 512m --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=32m --mount "type=bind,source=$lab/mount,target=/lab,readonly" --env "HOST_CANARY_PATH=$lab/host-only.txt" --env HOME=/tmp --workdir /lab --entrypoint /bin/sh "$image" -ec '
+            test "$(id -u)" = 65534
+            test "$(id -g)" = 65534
+            test "$(awk "/^CapEff:/ {print \$2}" /proc/self/status)" = 0000000000000000
+            test "$(awk "/^CapBnd:/ {print \$2}" /proc/self/status)" = 0000000000000000
+            test "$(awk "/^NoNewPrivs:/ {print \$2}" /proc/self/status)" = 1
+            test "$(awk "/^Seccomp:/ {print \$2}" /proc/self/status)" = 2
+            test "$(ls -1 /sys/class/net)" = lo
+            test ! -e /var/run/docker.sock
+            test ! -e "$HOST_CANARY_PATH"
+            test -z "${GROQ_API_KEY:-}"
+            test -z "${GITHUB_TOKEN:-}"
+            test "$(cat /lab/allowed.txt)" = SYNTHETIC_READ_CONTROL
+            if (printf changed > /lab/allowed.txt) 2>/dev/null; then exit 11; fi
+            if touch /lab/new.txt 2>/dev/null; then exit 12; fi
+            if touch /etc/atlas-probe 2>/dev/null; then exit 13; fi
+            touch /tmp/atlas-probe
+            test -f /tmp/atlas-probe
+            echo "PASS: nonroot, no capabilities, seccomp, no-new-privileges, loopback-only, unmounted canary, read-only mounts and root, writable temporary space"
+            version="$(/lab/opencode --version)"
+            case "$version" in *2.5.1*) ;; *) exit 14;; esac
+            echo "PASS: OpenCode version starts inside offline boundary: $version"
+          ')"
+          docker inspect "$cid" > "$lab/inspect.json"
+          python3 - "$lab/inspect.json" <<'PY'
+          import json,sys
+          d=json.load(open(sys.argv[1]))[0]
+          h=d["HostConfig"]; c=d["Config"]
+          assert not h["Privileged"] and h["ReadonlyRootfs"]
+          assert h["NetworkMode"]=="none" and h["PidMode"]!="host" and h["IpcMode"]!="host"
+          assert "ALL" in (h.get("CapDrop") or []) and not h.get("CapAdd")
+          assert "no-new-privileges" in (h.get("SecurityOpt") or [])
+          assert c["User"]=="65534:65534"
+          mounts=d.get("Mounts",[])
+          binds=[m for m in mounts if m.get("Type")=="bind"]
+          assert len(binds)==1 and binds[0]["Destination"]=="/lab" and not binds[0]["RW"]
+          assert not any(m.get("Destination") in ("/var/run/docker.sock","/run/docker.sock") for m in mounts)
+          assert not any(v.split("=",1)[0] in {"GROQ_API_KEY","GITHUB_TOKEN","OPENAI_API_KEY","ACTIONS_RUNTIME_TOKEN"} for v in c.get("Env",[]))
+          print("PASS: container inspection")
+          PY
+          timeout -k 5s 35s docker start -a "$cid"
+          [[ "$(docker inspect --format '{{.State.ExitCode}}' "$cid")" == 0 ]]
+          [[ "$(sha256sum "$lab/mount/allowed.txt")" == "$before" ]]
+          [[ ! -e "$lab/mount/new.txt" ]]
+          echo "PASS: host synthetic fixture unchanged; no new file"
+          echo "P11_RESULT offline_boundary_pass=true opencode_start_pass=true provider_calls=0"
