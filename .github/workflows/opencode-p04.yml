@@ -1,16 +1,13 @@
 name: P0.4 OpenCode synthetic smoke
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/opencode-p04.yml']
 permissions: {}
 concurrency:
   group: opencode-p04
   cancel-in-progress: false
 jobs:
   smoke:
-    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.run_attempt == 1
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.actor == 'Juniorbah' && github.run_attempt == 1 && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -18,6 +15,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Honor the provider's observed 429 retry-after; no automatic retry.
+          if (( $(date -u +%s) < 1797206461 )); then
+            echo 'Deferred: previous provider cooldown has not elapsed (2026-12-14 00:01:01 UTC).'
+            exit 1
+          fi
           umask 077
           lab="$(mktemp -d)"
           trap 'rm -rf "$lab"' EXIT
@@ -46,6 +48,7 @@ jobs:
           with path.open("rb") as f:
               actual = hashlib.file_digest(f, "sha256").hexdigest()
           assert "sha256:" + actual == digest, "Digest mismatch"
+          assert actual == "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def", "Asset differs from previously verified release"
           print("Verified asset:", a["name"], "SHA-256:", actual, flush=True)
           if a["name"].endswith(".zip"):
               with zipfile.ZipFile(path) as z:
@@ -94,6 +97,10 @@ jobs:
           echo
           head -c 4000 "$lab/stderr.txt"
           echo
+          if grep -q '"provider.free-limit"' "$lab/response.jsonl"; then
+            echo "NO-GO: provider free quota exhausted. Respect any retry-after; no automatic retry or paid fallback." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           [[ "$rc" == 0 ]] || exit 1
           python3 - "$lab/response.jsonl" <<'PY'
           import json, sys
