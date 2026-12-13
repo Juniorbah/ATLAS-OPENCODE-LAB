@@ -19,8 +19,9 @@ jobs:
           set -euo pipefail
           lab="$RUNNER_TEMP/m32"
           mkdir -p "$lab/home"
+          touch "$lab/user.npmrc" "$lab/global.npmrc"
           cd "$lab"
-          export HOME="$lab/home" NPM_CONFIG_USERCONFIG=/dev/null NPM_CONFIG_GLOBALCONFIG=/dev/null
+          export HOME="$lab/home" NPM_CONFIG_USERCONFIG="$lab/user.npmrc" NPM_CONFIG_GLOBALCONFIG="$lab/global.npmrc"
           node --version
           npm --version
           node -e 'const [a,b,c]=process.versions.node.split(".").map(Number); if(!((a===22&&(b>23||b===23&&c>=4))||(a===24&&(b>22||b===22&&c>=1))||(a===26&&(b>12||b===12&&c>=1))||a>26))process.exit(1)'
@@ -48,7 +49,7 @@ jobs:
           set -euo pipefail
           lab="$RUNNER_TEMP/m32"
           cd "$lab"
-          export HOME="$lab/home" NPM_CONFIG_USERCONFIG=/dev/null NPM_CONFIG_GLOBALCONFIG=/dev/null
+          export HOME="$lab/home" NPM_CONFIG_USERCONFIG="$lab/user.npmrc" NPM_CONFIG_GLOBALCONFIG="$lab/global.npmrc"
           export npm_config_registry=https://registry.npmjs.org/ npm_config_ignore_scripts=true npm_config_fund=false npm_config_fetch_retries=0 npm_config_fetch_timeout=25000
           set +e
           timeout -k 3s 90s npm audit signatures --omit=optional > signatures.log 2>&1
