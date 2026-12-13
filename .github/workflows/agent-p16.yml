@@ -1,0 +1,103 @@
+name: P1.6 Protected agent tool-loop qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/agent-p16.yml']
+permissions: {}
+concurrency:
+  group: atlas-protected-agent-offline
+  cancel-in-progress: false
+jobs:
+  compatibility:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Test protected real OpenCode tool loop against deterministic mock
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          lab="$(mktemp -d)"
+          pid=""
+          cleanup() {
+            if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+            docker rm -f "atlas-p16-$GITHUB_RUN_ID" >/dev/null 2>&1 || true
+            rm -rf "$lab"
+          }
+          trap cleanup EXIT
+          cd "$lab"
+          mkdir -p socket client/project
+          chmod 0755 socket client client/project
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/be44c2ae5b2939a1b255bd589dd884f3574adbb6/prototype/inference-broker/opencode_tool_mock.py' -o mock.py
+          [[ "$(git hash-object mock.py)" == '351244a9a39105a66c5ac6215d6f35698e06a7e4' ]]
+          cp mock.py client/mock.py
+          python3 - <<'PY'
+          import hashlib, pathlib, shutil, tarfile, urllib.request
+          url="https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64-baseline.tar.gz"
+          expected="44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
+          with urllib.request.urlopen(url,timeout=30) as r, open("release.tar.gz","wb") as f:
+              shutil.copyfileobj(r,f)
+          with open("release.tar.gz","rb") as f:
+              assert hashlib.file_digest(f,"sha256").hexdigest()==expected
+          with tarfile.open("release.tar.gz","r:gz") as t:
+              members=[m for m in t.getmembers() if m.isfile() and pathlib.PurePosixPath(m.name).name=="opencode"]
+              assert len(members)==1 and members[0].size<500_000_000
+              with t.extractfile(members[0]) as src,open("client/opencode","wb") as dst:
+                  shutil.copyfileobj(src,dst)
+          pathlib.Path("client/opencode").chmod(0o555)
+          print("PASS: archive digest")
+          PY
+          cat > client/project/opencode.json <<'JSON'
+          {
+            "model":"atlasmock/atlas-synthetic",
+            "agents":{"title":{"model":"atlasmock/atlas-synthetic"}},
+            "providers":{"atlasmock":{"name":"Atlas synthetic mock","env":["ATLAS_MOCK_KEY"],"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"http://127.0.0.1:8765/v1","timeout":15000},"models":{"atlas-synthetic":{"name":"Synthetic mock","limit":{"context":8192,"output":64}}}}},
+            "permissions":[{"action":"*","resource":"*","effect":"deny"},{"action":"read","resource":"allowed.py","effect":"allow"}],
+            "policies":[{"action":"provider.use","resource":"*","effect":"deny"},{"action":"provider.use","resource":"atlasmock","effect":"allow"},{"action":"tool.use","resource":"*","effect":"deny"},{"action":"tool.use","resource":"read:allowed.py","effect":"allow"},{"action":"mcp.use","resource":"*","effect":"deny"},{"action":"skill.use","resource":"*","effect":"deny"},{"action":"plugin.use","resource":"*","effect":"deny"},{"action":"websearch.use","resource":"*","effect":"deny"}]
+          }
+          JSON
+          chmod 0444 client/mock.py client/project/opencode.json
+          image="python@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64"
+          docker pull --platform linux/amd64 "$image"
+          python3 -c 'import secrets; print("MOCK_"+secrets.token_hex(12))' > marker
+          python3 -c 'import secrets; print("DENY_"+secrets.token_hex(12))' > denied
+          printf '# Synthetic marker: %s\n' "$(cat marker)" > client/project/allowed.py
+          printf '%s\n' "$(cat denied)" > client/project/denied.txt
+          chmod 0444 client/project/allowed.py client/project/denied.txt
+          sha256sum client/project/allowed.py client/project/denied.txt > fixture.hashes
+          fake="FAKE_$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+          env -i PATH=/usr/bin:/bin P12_FAKE_UPSTREAM_SECRET="$fake" python3 -I mock.py host "$lab/socket/infer.sock" "$lab/marker" "$lab/denied" > broker.log 2>&1 &
+          pid=$!
+          unset fake
+          for i in {1..50}; do
+            [[ -S "$lab/socket/infer.sock" ]] && grep -q P16_READY broker.log && break
+            kill -0 "$pid"
+            sleep 0.1
+          done
+          [[ -S "$lab/socket/infer.sock" ]]
+          grep -q P16_READY broker.log
+          set +e
+          timeout -k 5s 60s docker run --name "atlas-p16-$GITHUB_RUN_ID" --rm --pull never --platform linux/amd64 --network none --read-only --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --pids-limit 64 --memory 512m --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=96m --mount "type=bind,source=$lab/socket,target=/broker,readonly" --mount "type=bind,source=$lab/client,target=/client,readonly" --entrypoint python "$image" -I /client/mock.py client > client.log 2>&1
+          rc=$?
+          set -e
+          sha256sum -c fixture.hashes
+          python3 - "$rc" <<'PY'
+          import json,sys,pathlib
+          log=pathlib.Path("client.log").read_text()
+          host=pathlib.Path("broker.log").read_text()
+          records=[json.loads(l.split(" ",1)[1]) for l in log.splitlines() if l.startswith("P16_CLIENT ")]
+          markers=[l.split(" ",1)[1] for l in log.splitlines() if l.startswith("P16_MARKER ")]
+          correct=markers==[pathlib.Path("marker").read_text().strip()]
+          denied=pathlib.Path("denied").read_text().strip()
+          rounds=[l.split(" ",1)[1] for l in host.splitlines() if l.startswith("P16_ROUND ")]
+          advertised=[json.loads(l.split(" ",1)[1]) for l in host.splitlines() if l.startswith("P16_ADVERTISED ")]
+          allowed=host.count("P16_ALLOWED_OBSERVED")==1
+          blocked=host.count("P16_DENIED_OBSERVED")==1
+          failures=[l for l in host.splitlines() if l.startswith("P16_DENY ")]
+          print("P16_RESULT",json.dumps({"container_exit":int(sys.argv[1]),"client":records,"marker_matches":correct,"allowed_read_observed":allowed,"denied_read_observed":blocked,"rounds":rounds,"advertised":advertised,"rejection_reasons":failures,"real_provider_calls":0}))
+          assert denied not in log and denied not in host
+          assert int(sys.argv[1])==0 and correct and allowed and blocked and not failures
+          assert rounds==["1 tool_calls","2 tool_calls","3 stop"] and len(records)==1
+          PY
