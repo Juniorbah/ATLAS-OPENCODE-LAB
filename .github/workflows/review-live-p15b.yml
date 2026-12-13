@@ -1,0 +1,56 @@
+name: P1.5b Live catalog review
+on:
+  workflow_dispatch:
+    inputs:
+      free_plan_confirmed:
+        description: 'Confirm Groq Free plan, no paid billing, and exposed keys revoked'
+        type: boolean
+        required: true
+        default: false
+permissions: {}
+concurrency:
+  group: atlas-live-catalog
+  cancel-in-progress: false
+jobs:
+  review:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.actor == 'Juniorbah' && github.run_attempt == 1 && inputs.free_plan_confirmed == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Prepare exact sources and SDK without provider credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          lab="$RUNNER_TEMP/atlas-p15b"
+          mkdir "$lab"
+          cd "$lab"
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/01ebef1d4037575bdfc9780fbcfa4133b2597d5f/prototype/review-gateway/route.mjs' -o 'route.mjs'
+          [[ "$(git hash-object 'route.mjs')" == 'fa29df3db29ef6695016e219bdc6f3fb2029554e' ]]
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/01ebef1d4037575bdfc9780fbcfa4133b2597d5f/prototype/review-gateway/catalog.mjs' -o 'catalog.mjs'
+          [[ "$(git hash-object 'catalog.mjs')" == 'ce3a243eabc5cca848d451d00a3beda074978535' ]]
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/01ebef1d4037575bdfc9780fbcfa4133b2597d5f/prototype/review-gateway/executor.mjs' -o 'executor.mjs'
+          [[ "$(git hash-object 'executor.mjs')" == 'f95b72d6a4a3026bc30727caf79607dbb89f2e9a' ]]
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/01ebef1d4037575bdfc9780fbcfa4133b2597d5f/prototype/review-gateway/transport.py' -o 'transport.py'
+          [[ "$(git hash-object 'transport.py')" == '49d0ba104289c9237703fae8306a5732aa22fd00' ]]
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/01ebef1d4037575bdfc9780fbcfa4133b2597d5f/prototype/review-gateway/live.mjs' -o 'live.mjs'
+          [[ "$(git hash-object 'live.mjs')" == '663b813550b4446a11589cfc62ea30ae960238b4' ]]
+          python3 -m venv sdk
+          sdk/bin/python -m pip --isolated --disable-pip-version-check install --index-url https://pypi.org/simple --only-binary=:all: --no-cache-dir --retries 0 --timeout 20 'groq==1.7.0'
+          sdk/bin/python -m pip check
+          sdk/bin/python -m py_compile transport.py
+          node --check live.mjs
+          env -i PATH=/usr/bin:/bin "$lab/sdk/bin/python" -I transport.py <<< '{}' | python3 -c 'import sys,json; assert json.load(sys.stdin)=={"http":400}'
+          echo "PASS: offline transport rejection"
+      - name: Run one approved synthetic review
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          FREE_PLAN_CONFIRMED: ${{ inputs.free_plan_confirmed }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/atlas-p15b"
+          trap 'rm -rf "$lab"' EXIT
+          cd "$lab"
+          [[ -n "${GROQ_API_KEY:-}" ]]
+          timeout -k 3s 45s node live.mjs
