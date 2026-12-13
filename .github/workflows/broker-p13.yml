@@ -1,0 +1,109 @@
+name: P1.3 Protected live Groq inference
+on:
+  workflow_dispatch:
+    inputs:
+      free_plan_confirmed:
+        description: 'Confirm Groq Free plan, no paid billing, and exposed keys revoked'
+        required: true
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: atlas-protected-live
+  cancel-in-progress: false
+jobs:
+  compatibility:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.actor == 'Juniorbah' && github.run_attempt == 1 && inputs.free_plan_confirmed == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Prepare verified client and SDK without provider credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          lab="$RUNNER_TEMP/atlas-p13"
+          mkdir "$lab"
+          cd "$lab"
+          mkdir -p socket client/project
+          chmod 0755 socket client client/project
+          curl --fail --silent --show-error --location --max-time 20 'https://raw.githubusercontent.com/Juniorbah/ATLAS-OPENCODE-LAB/3c2d8633a8af997335dcd27ee373eae9fc1bbedd/prototype/inference-broker/opencode_live.py' -o mock.py
+          [[ "$(git hash-object mock.py)" == '2a213ef2ee2f7b534bb2719fd3c1c1175dfc35a8' ]]
+          cp mock.py client/mock.py
+          python3 - <<'PY'
+          import hashlib, pathlib, shutil, tarfile, urllib.request
+          url="https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64-baseline.tar.gz"
+          expected="44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
+          with urllib.request.urlopen(url,timeout=30) as r, open("release.tar.gz","wb") as f:
+              shutil.copyfileobj(r,f)
+          with open("release.tar.gz","rb") as f:
+              assert hashlib.file_digest(f,"sha256").hexdigest()==expected
+          with tarfile.open("release.tar.gz","r:gz") as t:
+              members=[m for m in t.getmembers() if m.isfile() and pathlib.PurePosixPath(m.name).name=="opencode"]
+              assert len(members)==1 and members[0].size<500_000_000
+              with t.extractfile(members[0]) as src,open("client/opencode","wb") as dst:
+                  shutil.copyfileobj(src,dst)
+          pathlib.Path("client/opencode").chmod(0o555)
+          print("PASS: archive digest")
+          PY
+          cat > client/project/opencode.json <<'JSON'
+          {
+            "model":"atlasmock/atlas-synthetic",
+            "agents":{"title":{"model":"atlasmock/atlas-synthetic"}},
+            "providers":{"atlasmock":{"name":"Atlas synthetic mock","env":["ATLAS_MOCK_KEY"],"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"http://127.0.0.1:8765/v1","timeout":15000},"models":{"atlas-synthetic":{"name":"Synthetic mock","limit":{"context":8192,"output":64}}}}},
+            "permissions":[{"action":"*","resource":"*","effect":"deny"}],
+            "policies":[{"action":"provider.use","resource":"*","effect":"deny"},{"action":"provider.use","resource":"atlasmock","effect":"allow"},{"action":"tool.use","resource":"*","effect":"deny"},{"action":"mcp.use","resource":"*","effect":"deny"},{"action":"skill.use","resource":"*","effect":"deny"},{"action":"plugin.use","resource":"*","effect":"deny"},{"action":"websearch.use","resource":"*","effect":"deny"}]
+          }
+          JSON
+          chmod 0444 client/mock.py client/project/opencode.json
+          image="python@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64"
+          docker pull --platform linux/amd64 "$image"
+          python3 -m venv "$lab/sdk"
+          "$lab/sdk/bin/python" -m pip --isolated --disable-pip-version-check install --index-url https://pypi.org/simple --only-binary=:all: --no-cache-dir --retries 0 --timeout 20 'groq==1.7.0'
+          "$lab/sdk/bin/python" -m pip check
+      - name: One fixed synthetic upstream call through isolated client
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          lab="$RUNNER_TEMP/atlas-p13"
+          pid=""
+          cleanup() {
+            if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+            docker rm -f "atlas-p13-$GITHUB_RUN_ID" >/dev/null 2>&1 || true
+            rm -rf "$lab"
+          }
+          trap cleanup EXIT
+          cd "$lab"
+          [[ -n "${GROQ_API_KEY:-}" ]] || exit 1
+          "$lab/sdk/bin/python" -I mock.py host "$lab/socket/infer.sock" > broker.log 2>&1 &
+          pid=$!
+          unset GROQ_API_KEY
+          for i in {1..50}; do
+            [[ -S "$lab/socket/infer.sock" ]] && grep -q P13_READY broker.log && break
+            kill -0 "$pid"
+            sleep 0.1
+          done
+          [[ -S "$lab/socket/infer.sock" ]]
+          grep -q P13_READY broker.log
+          image="python@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64"
+          set +e
+          timeout -k 5s 60s docker run --name "atlas-p13-$GITHUB_RUN_ID" --rm --pull never --platform linux/amd64 --network none --read-only --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --pids-limit 64 --memory 512m --cpus 1 --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=96m --mount "type=bind,source=$lab/socket,target=/broker,readonly" --mount "type=bind,source=$lab/client,target=/client,readonly" --entrypoint python "$image" -I /client/mock.py client > client.log 2>&1
+          rc=$?
+          set -e
+          python3 - "$rc" <<'PY'
+          import json,sys,pathlib
+          log=pathlib.Path("client.log").read_text()
+          host=pathlib.Path("broker.log").read_text()
+          records=[json.loads(l.split(" ",1)[1]) for l in log.splitlines() if l.startswith("P13_CLIENT ")]
+          answers=[l.split(" ",1)[1] for l in log.splitlines() if l.startswith("P13_ANSWER ")]
+          upstream=[json.loads(l.split(" ",1)[1]) for l in host.splitlines() if l.startswith("P13_UPSTREAM ")]
+          errors=[json.loads(l.split(" ",1)[1]) for l in host.splitlines() if l.startswith("P13_UPSTREAM_ERROR ")]
+          successes=host.count("P13_BROKER calls=1 response=200")
+          correct=answers==["42"]
+          print("P13_RESULT",json.dumps({"container_exit":int(sys.argv[1]),"client":records,"answer_matches":correct,"upstream_successes":successes,"upstream":upstream,"upstream_errors":errors}))
+          assert int(sys.argv[1])==0 and correct and successes==1 and len(upstream)==1 and not errors and len(records)==1
+          assert upstream[0]["http"]==200 and upstream[0]["model"]=="qwen/qwen3.8-27b"
+          PY
