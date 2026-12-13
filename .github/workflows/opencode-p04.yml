@@ -1,0 +1,109 @@
+name: P0.4 OpenCode synthetic smoke
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/opencode-p04.yml']
+permissions: {}
+concurrency:
+  group: opencode-p04
+  cancel-in-progress: false
+jobs:
+  smoke:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify release and perform bounded synthetic test
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          lab="$(mktemp -d)"
+          trap 'rm -rf "$lab"' EXIT
+          mkdir -p "$lab/home" "$lab/config/opencode" "$lab/data" "$lab/cache" "$lab/project"
+          cd "$lab"
+          python3 - <<'PY'
+          import hashlib, json, pathlib, re, tarfile, urllib.request, zipfile, shutil
+          def get(url):
+              return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent":"synthetic-cloud-lab"}), timeout=30)
+          with get("https://api.github.com/repos/anomalyco/opencode/releases/tags/v2.5.1") as r:
+              release = json.load(r)
+          assert release["tag_name"] == "v2.5.1" and not release["draft"] and not release["prerelease"]
+          candidates = [a for a in release["assets"] if re.fullmatch(r"opencode-linux-(?:x64|x86_64)(?:-baseline)?\.(?:tar\.gz|zip)", a["name"])]
+          print("Candidate assets:", [a["name"] for a in candidates], flush=True)
+          candidates.sort(key=lambda a: ("baseline" not in a["name"], not a["name"].endswith(".tar.gz")))
+          assert candidates, "No recognized Linux CLI asset"
+          a = candidates[0]
+          digest = a.get("digest") or ""
+          assert re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "Official digest unavailable"
+          url = a["browser_download_url"]
+          assert url.startswith("https://github.com/anomalyco/opencode/releases/download/v2.5.1/")
+          assert 0 < a["size"] < 500_000_000
+          path = pathlib.Path("release.archive")
+          with get(url) as r, path.open("wb") as f:
+              shutil.copyfileobj(r, f)
+          with path.open("rb") as f:
+              actual = hashlib.file_digest(f, "sha256").hexdigest()
+          assert "sha256:" + actual == digest, "Digest mismatch"
+          print("Verified asset:", a["name"], "SHA-256:", actual, flush=True)
+          if a["name"].endswith(".zip"):
+              with zipfile.ZipFile(path) as z:
+                  members = [i for i in z.infolist() if not i.is_dir() and pathlib.PurePosixPath(i.filename).name == "opencode"]
+                  assert len(members) == 1 and members[0].file_size < 500_000_000
+                  with z.open(members[0]) as src, open("opencode", "wb") as out: shutil.copyfileobj(src, out)
+          else:
+              with tarfile.open(path, "r:gz") as t:
+                  members = [m for m in t.getmembers() if m.isfile() and pathlib.PurePosixPath(m.name).name == "opencode"]
+                  assert len(members) == 1 and members[0].size < 500_000_000
+                  with t.extractfile(members[0]) as src, open("opencode", "wb") as out: shutil.copyfileobj(src, out)
+          pathlib.Path("opencode").chmod(0o500)
+          PY
+          model='opencode/deepseek-v4.1-flash-free'
+          cat > "$lab/project/opencode.json" <<'JSON'
+          {
+            "model": "opencode/deepseek-v4.1-flash-free",
+            "permissions": [{"action":"*","resource":"*","effect":"deny"}],
+            "policies": [
+              {"action":"provider.use","resource":"*","effect":"deny"},
+              {"action":"provider.use","resource":"opencode","effect":"allow"},
+              {"action":"tool.use","resource":"*","effect":"deny"},
+              {"action":"mcp.use","resource":"*","effect":"deny"},
+              {"action":"skill.use","resource":"*","effect":"deny"},
+              {"action":"plugin.use","resource":"*","effect":"deny"},
+              {"action":"websearch.use","resource":"*","effect":"deny"}
+            ]
+          }
+          JSON
+          cp "$lab/project/opencode.json" "$lab/config/opencode/opencode.json"
+          cd "$lab/project"
+          clean=(env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$lab/home" XDG_CONFIG_HOME="$lab/config" XDG_DATA_HOME="$lab/data" XDG_CACHE_HOME="$lab/cache" LANG=C.UTF-8 CI=true)
+          version="$( "${clean[@]}" timeout -k 2s 15s "$lab/opencode" --version )"
+          echo "CLI version: $version"
+          [[ "$version" == *2.5.1* ]]
+          "${clean[@]}" timeout -k 2s 15s "$lab/opencode" run --help > "$lab/help.txt"
+          grep -q -- '--standalone' "$lab/help.txt"
+          grep -q -- '--format' "$lab/help.txt"
+          echo 'One CLI invocation; internal retries may occur. No provider credentials.'
+          set +e
+          "${clean[@]}" timeout -k 3s 40s "$lab/opencode" run --standalone --model "$model" --format json 'Synthetic smoke only. Compute 17 + 25. Reply with just the decimal result. Do not use tools.' > "$lab/response.jsonl" 2> "$lab/stderr.txt"
+          rc=$?
+          set -e
+          echo "CLI exit: $rc"
+          head -c 24000 "$lab/response.jsonl"
+          echo
+          head -c 4000 "$lab/stderr.txt"
+          echo
+          [[ "$rc" == 0 ]] || exit 1
+          python3 - "$lab/response.jsonl" <<'PY'
+          import json, sys
+          events = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+          texts = []
+          for e in events:
+              if e.get("type") == "text":
+                  p = e.get("part", {})
+                  if isinstance(p, dict): texts.append(p.get("text", ""))
+                  if isinstance(e.get("text"), str): texts.append(e["text"])
+          assert "".join(texts).strip() == "42", "Expected text event not found; inspect JSONL."
+          print("PASS: expected synthetic text event; model and cost metadata require review.")
+          PY
