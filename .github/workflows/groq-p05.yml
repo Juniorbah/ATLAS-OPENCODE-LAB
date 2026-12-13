@@ -1,0 +1,50 @@
+name: P0.5 Groq free-tier synthetic API smoke
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: groq-synthetic-smoke
+  cancel-in-progress: false
+jobs:
+  smoke:
+    if: github.repository == 'Juniorbah/ATLAS-OPENCODE-LAB' && github.actor == 'Juniorbah' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Single synthetic request (no checkout, no retries)
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys, time, urllib.request, urllib.error
+          key = os.environ.get("GROQ_API_KEY", "")
+          if not key:
+              sys.exit("BLOCKED: configure a key from a Groq organization on the Free plan only.")
+          model = "qwen/qwen3.8-27b"
+          payload = {"model": model, "messages": [{"role": "user", "content": "Synthetic smoke test. Calculate 17 + 25. Reply only with the decimal result."}], "max_completion_tokens": 256, "temperature": 0}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect)
+          req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"}, method="POST")
+          started = time.monotonic()
+          try:
+              with opener.open(req, timeout=25) as response:
+                  result = json.load(response)
+                  print("HTTP:", response.status)
+          except urllib.error.HTTPError as exc:
+              print("HTTP error:", exc.code, "Retry-After:", exc.headers.get("Retry-After", "not supplied"))
+              sys.exit("NO-GO: stop without retry or paid fallback.")
+          except Exception as exc:
+              sys.exit("NO-GO: request failed (" + type(exc).__name__ + "). No retry.")
+          print("Elapsed seconds:", round(time.monotonic() - started, 3))
+          print("Reported model:", result.get("model"))
+          usage = result.get("usage") or {}
+          print("Reported tokens:", {k: usage.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")})
+          assert result.get("model") == model, "Unexpected model; stop."
+          text = result["choices"][0]["message"]["content"]
+          assert isinstance(text, str) and text.strip() == "42", "Unexpected synthetic answer; stop."
+          print("PASS: direct API synthetic answer confirmed. Billing and OpenCode integration remain separate gates.")
+          PY
